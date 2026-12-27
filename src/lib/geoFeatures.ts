@@ -2,6 +2,7 @@ import type { Bounds, LatLng } from "../types";
 import { boundaryAreaKm2, boundaryFromRelation, padBounds, pointInBoundary, type BoundaryMember, type BoundaryRing } from "./boundary";
 import { fetchWithTimeout, runOverpass, type OverpassElement } from "./external";
 import { boundsKey } from "./geo";
+import { persistentClear, persistentGet, persistentSet, persistentSetMany } from "./persistentCache";
 
 // ---------------------------------------------------------------------------
 // Projection helpers
@@ -119,6 +120,12 @@ export async function fetchTransitLines(bounds: Bounds): Promise<TransitLineFeat
   const key = boundsKey(bounds);
   const existing = transitLineCache.get(key);
   if (existing) return existing;
+  const saved = persistentGet<TransitLineFeature[]>("transitLines", key);
+  if (Array.isArray(saved)) {
+    const hit = Promise.resolve(saved);
+    transitLineCache.set(key, hit);
+    return hit;
+  }
   const promise = (async () => {
     const bb = bboxStr(padBounds(bounds, 0.12));
     const railQuery = `[out:json][timeout:60];(rel["type"="route"]["route"~"^(subway|light_rail|tram|train|monorail|ferry)$"](${bb}););out geom;`;
@@ -133,6 +140,7 @@ export async function fetchTransitLines(bounds: Bounds): Promise<TransitLineFeat
         lines = [];
       }
     }
+    persistentSet("transitLines", key, lines, 4);
     return lines;
   })().catch((err) => {
     transitLineCache.delete(key);
@@ -177,6 +185,12 @@ export async function fetchWaterBodies(bounds: Bounds, major = false): Promise<W
   const key = `${boundsKey(bounds)}|${major ? "major" : "any"}`;
   const existing = waterBodyCache.get(key);
   if (existing) return existing;
+  const saved = persistentGet<WaterBodyFeature[]>("waterBodies", key);
+  if (Array.isArray(saved)) {
+    const hit = Promise.resolve(saved);
+    waterBodyCache.set(key, hit);
+    return hit;
+  }
   const promise = (async () => {
     const bb = bboxStr(padBounds(bounds, 0.25));
     const query = `[out:json][timeout:50];(
@@ -211,7 +225,9 @@ export async function fetchWaterBodies(bounds: Bounds, major = false): Promise<W
       feature.paths.push(...paths);
       feature.points.push(...points);
     }
-    return [...groups.values()];
+    const result = [...groups.values()];
+    persistentSet("waterBodies", key, result, 6);
+    return result;
   })().catch((err) => {
     waterBodyCache.delete(key);
     throw err;
@@ -249,6 +265,12 @@ export async function fetchLandmasses(bounds: Bounds): Promise<LandmassFeature[]
   const key = boundsKey(bounds);
   const existing = landmassCache.get(key);
   if (existing) return existing;
+  const saved = persistentGet<LandmassFeature[]>("landmasses", key);
+  if (Array.isArray(saved)) {
+    const hit = Promise.resolve(saved);
+    landmassCache.set(key, hit);
+    return hit;
+  }
   const promise = (async () => {
     const bb = bboxStr(padBounds(bounds, 0.15));
     const query = `[out:json][timeout:40];(nwr["place"~"^(island|islet|continent)$"](${bb}););out geom;`;
@@ -272,6 +294,7 @@ export async function fetchLandmasses(bounds: Bounds): Promise<LandmassFeature[]
       if (rings.length) out.push({ id: `${el.type}/${el.id}`, name, rings, areaKm2: boundaryAreaKm2(rings) });
     }
     out.sort((a, b) => a.areaKm2 - b.areaKm2);
+    persistentSet("landmasses", key, out, 6);
     return out;
   })().catch((err) => {
     landmassCache.delete(key);
@@ -301,7 +324,13 @@ export async function fetchElevations(points: LatLng[]): Promise<number[]> {
   const missing = new Map<string, LatLng>();
   for (const p of points) {
     const k = elevationKey(p);
-    if (!elevationCache.has(k) && !missing.has(k)) missing.set(k, p);
+    if (elevationCache.has(k)) continue;
+    const saved = persistentGet<number>("elevation", k);
+    if (typeof saved === "number" && Number.isFinite(saved)) {
+      elevationCache.set(k, saved);
+      continue;
+    }
+    if (!missing.has(k)) missing.set(k, p);
   }
   const entries = [...missing.entries()];
   for (let i = 0; i < entries.length; i += 100) {
@@ -315,7 +344,13 @@ export async function fetchElevations(points: LatLng[]): Promise<number[]> {
     if (!Array.isArray(elevs) || elevs.length !== chunk.length || !elevs.every((v) => typeof v === "number")) {
       throw new Error("Elevation data was incomplete.");
     }
-    chunk.forEach(([k], j) => elevationCache.set(k, Number(elevs[j])));
+    const savedEntries: Array<[string, number]> = [];
+    chunk.forEach(([k], j) => {
+      const v = Number(elevs[j]);
+      elevationCache.set(k, v);
+      savedEntries.push([k, v]);
+    });
+    persistentSetMany("elevation", savedEntries, 5000);
   }
   return points.map((p) => elevationCache.get(elevationKey(p)) ?? NaN);
 }
@@ -328,4 +363,8 @@ export function clearGeoFeatureCaches(): void {
   waterBodyCache.clear();
   landmassCache.clear();
   elevationCache.clear();
+  persistentClear("transitLines");
+  persistentClear("waterBodies");
+  persistentClear("landmasses");
+  persistentClear("elevation");
 }

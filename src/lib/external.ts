@@ -13,6 +13,7 @@ import type {
 import { POI_META } from "../data/questions";
 import { boundsKey, haversineMeters } from "./geo";
 import { boundaryFromRelation, padBounds, pointInBoundary, unionBoundaryFromRelations, type BoundaryMember, type BoundaryRing, type CityBoundary } from "./boundary";
+import { persistentClear, persistentDelete, persistentEntries, persistentGet, persistentSet, persistentSetMany } from "./persistentCache";
 
 export function fetchWithTimeout(input: string, init: RequestInit = {}, ms = 20000): Promise<Response> {
   const ctrl = new AbortController();
@@ -67,9 +68,17 @@ function photonLabel(p: Record<string, string | undefined>): string {
   return [...new Set(parts.filter(Boolean))].slice(0, 4).join(", ");
 }
 
+const geocodeMemory = new Map<string, GeocodeResult[]>();
+
 export async function searchPlaces(query: string): Promise<GeocodeResult[]> {
   const q = query.trim();
   if (q.length < 2) return [];
+  const cacheKey = q.toLowerCase();
+  const cached = geocodeMemory.get(cacheKey) ?? persistentGet<GeocodeResult[]>("geocode", cacheKey);
+  if (cached) {
+    geocodeMemory.set(cacheKey, cached);
+    return cached;
+  }
   const url = `https://photon.komoot.io/api/?q=${encodeURIComponent(q)}&limit=6&lang=en`;
   const res = await fetchWithTimeout(url, {}, 10000);
   if (!res.ok) throw new Error(`Place search failed (${res.status})`);
@@ -98,10 +107,16 @@ export async function searchPlaces(query: string): Promise<GeocodeResult[]> {
       boundaryKind: kind ?? undefined,
     });
   }
-  return out.slice(0, 6);
+  const result = out.slice(0, 6);
+  geocodeMemory.set(cacheKey, result);
+  persistentSet("geocode", cacheKey, result, 60);
+  return result;
 }
 
 export async function reverseGeocode(p: LatLng): Promise<string | null> {
+  const key = `${p.lat.toFixed(4)},${p.lng.toFixed(4)}`;
+  const cached = persistentGet<string | null>("reverseGeocode", key);
+  if (cached !== undefined) return cached;
   try {
     const url = `https://photon.komoot.io/reverse?lat=${p.lat}&lon=${p.lng}&limit=1&lang=en`;
     const res = await fetchWithTimeout(url, {}, 8000);
@@ -109,8 +124,9 @@ export async function reverseGeocode(p: LatLng): Promise<string | null> {
     const data = (await res.json()) as { features?: PhotonFeature[] };
     const props = data.features?.[0]?.properties;
     if (!props) return null;
-    const label = photonLabel(props);
-    return label || null;
+    const label = photonLabel(props) || null;
+    if (label) persistentSet("reverseGeocode", key, label, 100);
+    return label;
   } catch {
     return null;
   }
@@ -254,28 +270,57 @@ const poiCache = new Map<string, Promise<PoiResult>>();
 
 export function clearPoiCache(): void {
   poiCache.clear();
+  persistentClear("poi");
+}
+
+function pointInsideBounds(b: Bounds, p: LatLng): boolean {
+  return p.lat >= b.south && p.lat <= b.north && p.lng >= b.west && p.lng <= b.east;
 }
 
 function poiCacheKey(poi: PoiKey, bounds: Bounds, opts?: PoiSearchOptions): string {
-  const points = opts?.points?.length
-    ? `p:${opts.points
+  // Points inside the board are already covered by board-wide nearest-POI expansion, so
+  // moving the seekers inside the board does not change the required query/cache key.
+  const outsidePts = (opts?.points ?? []).filter((p) => !pointInsideBounds(bounds, p));
+  const points = outsidePts.length
+    ? `p:${outsidePts
         .map((p) => `${p.lat.toFixed(4)},${p.lng.toFixed(4)}`)
         .sort()
         .join(";")}`
     : "";
-  const reach = opts?.reach ? `r:${opts.reach.center.lat.toFixed(4)},${opts.reach.center.lng.toFixed(4)},${Math.round(opts.reach.radiusM)}` : "";
+  // A Tentacles reach centered inside the board is covered by expanding the whole board, so
+  // the cache key depends only on the radius — moving the seekers does not trigger a refetch.
+  const reachCenterInside = !!opts?.reach && pointInsideBounds(bounds, opts.reach.center);
+  const reach = opts?.reach
+    ? reachCenterInside
+      ? `r:${Math.round(opts.reach.radiusM)}`
+      : `r:${opts.reach.center.lat.toFixed(4)},${opts.reach.center.lng.toFixed(4)},${Math.round(opts.reach.radiusM)}`
+    : "";
   return [poi, boundsKey(bounds), points, reach].filter(Boolean).join("|");
 }
 
 export async function fetchPois(poi: PoiKey, bounds: Bounds, force = false, opts?: PoiSearchOptions): Promise<PoiResult> {
   const key = poiCacheKey(poi, bounds, opts);
-  if (force) poiCache.delete(key);
+  if (force) {
+    poiCache.delete(key);
+    persistentClear("poi");
+  }
   const existing = poiCache.get(key);
   if (existing) return existing;
-  const promise = fetchPoisUncached(poi, bounds, opts).catch((err) => {
-    poiCache.delete(key);
-    throw err;
-  });
+  const saved = persistentGet<PoiResult>("poi", key);
+  if (saved) {
+    const hit = Promise.resolve(saved);
+    poiCache.set(key, hit);
+    return hit;
+  }
+  const promise = fetchPoisUncached(poi, bounds, opts)
+    .then((result) => {
+      persistentSet("poi", key, result, 40);
+      return result;
+    })
+    .catch((err) => {
+      poiCache.delete(key);
+      throw err;
+    });
   poiCache.set(key, promise);
   return promise;
 }
@@ -416,10 +461,14 @@ async function fetchPoisUncached(poi: PoiKey, bounds: Bounds, opts?: PoiSearchOp
     }
   };
 
-  // Tentacles only care about POIs within reach of the seekers' point.
+  // Tentacles only care about POIs within reach of the seekers' point. When the seekers are
+  // inside the board, fetch everything within reach of any point on the board once, so
+  // moving around does not requery. The solver still filters to the actual reach circle.
   if (opts?.reach) {
     const c = opts.reach.center;
-    const reachBox = expandBoundsMeters({ south: c.lat, north: c.lat, west: c.lng, east: c.lng }, opts.reach.radiusM + 1);
+    const reachBox = pointInsideBounds(bounds, c)
+      ? expandBoundsMeters(bounds, opts.reach.radiusM + 1)
+      : expandBoundsMeters({ south: c.lat, north: c.lat, west: c.lng, east: c.lng }, opts.reach.radiusM + 1);
     await queryBox(reachBox);
     return { features: clusterPoiFeatures(poi, features), truncated };
   }
@@ -450,6 +499,7 @@ async function fetchPoisUncached(poi: PoiKey, bounds: Bounds, opts?: PoiSearchOp
   const boardPadM = maxNearestM + samples.halfDiagM + 1;
   let finalBox = expandBoundsMeters(bounds, boardPadM);
   for (const p of opts?.points ?? []) {
+    if (pointInsideBounds(bounds, p)) continue; // already covered by the board expansion
     const d = nearestPoiToPoint(initial, p).distanceM;
     if (!Number.isFinite(d)) continue;
     const pointBox = expandBoundsMeters({ south: p.lat, north: p.lat, west: p.lng, east: p.lng }, d + 1);
@@ -743,6 +793,8 @@ export function clearStationCache(): void {
   stationCache.clear();
   polygonStationCache.clear();
   cityBoundaryCache.clear();
+  persistentClear("stations");
+  persistentClear("boundary");
 }
 
 const STATION_QUERY_LIMIT = 15000;
@@ -764,12 +816,23 @@ export async function fetchTransitStationsInBoundary(
   force = false,
 ): Promise<{ stations: TransitStation[]; truncated: boolean }> {
   const key = `poly:${boundsKey(bounds)}|${rings.length}|${rings[0]?.outer.length ?? 0}|${rings[0]?.outer[0]?.lat.toFixed(4) ?? ""}`;
-  if (force) polygonStationCache.delete(key);
+  if (force) {
+    polygonStationCache.delete(key);
+    persistentClear("stations");
+  }
   const existing = polygonStationCache.get(key);
   if (existing) return existing;
+  const saved = persistentGet<{ stations: TransitStation[]; truncated: boolean }>("stations", key);
+  if (saved) {
+    const hit = Promise.resolve(saved);
+    polygonStationCache.set(key, hit);
+    return hit;
+  }
   const promise = (async () => {
     const elements = await runOverpass(stationQuery(bounds), 60000, { nonEmpty: true });
-    return normalizeStations(elements, center, 0, elements.length >= STATION_QUERY_LIMIT, (st) => pointInBoundary(rings, st));
+    const result = normalizeStations(elements, center, 0, elements.length >= STATION_QUERY_LIMIT, (st) => pointInBoundary(rings, st));
+    persistentSet("stations", key, result, 6);
+    return result;
   })().catch((err) => {
     polygonStationCache.delete(key);
     throw err;
@@ -785,10 +848,21 @@ export async function fetchTransitStationsInBoundary(
 export async function fetchCityBoundary(osmIds: number | number[], centerHint: LatLng, force = false): Promise<CityBoundary> {
   const ids = [...new Set((Array.isArray(osmIds) ? osmIds : [osmIds]).filter((id) => Number.isFinite(id)))];
   if (!ids.length) throw new Error("No boundary relation was provided.");
-  const key = `${ids.join("+")}|${centerHint.lat.toFixed(3)},${centerHint.lng.toFixed(3)}`;
-  if (force) cityBoundaryCache.delete(key);
+  // The relation geometry is immutable, so the cache key is just the relation id(s) — the
+  // same city selected via a preset or a search result reuses the stored boundary.
+  const key = ids.join("+");
+  if (force) {
+    cityBoundaryCache.delete(key);
+    persistentClear("boundary");
+  }
   const existing = cityBoundaryCache.get(key);
   if (existing) return existing;
+  const saved = persistentGet<CityBoundary>("boundary", key);
+  if (saved?.rings?.length) {
+    const hit = Promise.resolve(saved);
+    cityBoundaryCache.set(key, hit);
+    return hit;
+  }
   const promise = (async () => {
     const timeoutSec = ids.length > 1 ? 60 : 45;
     const relClause = ids.length === 1 ? `rel(${ids[0]});` : `(${ids.map((id) => `rel(${id});`).join("")});`;
@@ -811,22 +885,38 @@ export async function fetchCityBoundary(osmIds: number | number[], centerHint: L
     const union = unionBoundaryFromRelations(memberLists, centerHint);
     if (!union || !union.rings.length) throw new Error("Could not assemble a polygon from this area's boundaries.");
     return union;
-  })().catch((err) => {
-    cityBoundaryCache.delete(key);
-    throw err;
-  });
+  })()
+    .then((boundary) => {
+      persistentSet("boundary", key, boundary, 8);
+      return boundary;
+    })
+    .catch((err) => {
+      cityBoundaryCache.delete(key);
+      throw err;
+    });
   cityBoundaryCache.set(key, promise);
   return promise;
 }
 
 export async function fetchTransitStations(center: LatLng, radiusKm: number, bounds: Bounds, force = false): Promise<{ stations: TransitStation[]; truncated: boolean }> {
   const key = `${center.lat.toFixed(4)},${center.lng.toFixed(4)},${radiusKm.toFixed(3)}`;
-  if (force) stationCache.delete(key);
+  if (force) {
+    stationCache.delete(key);
+    persistentClear("stations");
+  }
   const existing = stationCache.get(key);
   if (existing) return existing;
+  const saved = persistentGet<{ stations: TransitStation[]; truncated: boolean }>("stations", key);
+  if (saved) {
+    const hit = Promise.resolve(saved);
+    stationCache.set(key, hit);
+    return hit;
+  }
   const promise = (async () => {
     const elements = await runOverpass(stationQuery(bounds), 60000, { nonEmpty: true });
-    return normalizeStations(elements, center, radiusKm, elements.length >= STATION_QUERY_LIMIT);
+    const result = normalizeStations(elements, center, radiusKm, elements.length >= STATION_QUERY_LIMIT);
+    persistentSet("stations", key, result, 6);
+    return result;
   })().catch((err) => {
     stationCache.delete(key);
     throw err;
@@ -912,47 +1002,121 @@ export function adminAreaKey(area: AdminArea | null): string {
   return area ? `${area.level}|${area.name}` : "none";
 }
 
-// Persistent browser cache for admin lookups (localStorage; cookies are far too small
-// for station hierarchies and boundary polygons). All failures are non-fatal.
-const ADMIN_STORAGE_PREFIX = "hsc-admin-v1";
-function adminStorageGetMap<T>(name: string): Record<string, T> {
-  try {
-    if (typeof localStorage === "undefined") return {};
-    const raw = localStorage.getItem(`${ADMIN_STORAGE_PREFIX}:${name}`);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as Record<string, T> | null;
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
-  } catch {
-    return {};
-  }
-}
-function adminStorageSet(name: string, value: unknown): void {
-  try {
-    if (typeof localStorage === "undefined") return;
-    localStorage.setItem(`${ADMIN_STORAGE_PREFIX}:${name}`, JSON.stringify(value));
-  } catch {
-    // Quota exceeded or private-mode storage — the in-memory cache still works.
-  }
+// All admin lookups are cached in memory and persisted to browser storage (localStorage;
+// cookies are far too small for station hierarchies and boundary polygons). A board scan
+// records the divisions touching the board plus the "universal" enclosing divisions, so any
+// later point inside the scanned area (another station after Move, the seeker walking
+// around, the hider) is resolved locally by point-in-polygon with no network query.
+interface AdminScanRecord {
+  bbox: Bounds;
+  ids: string[];
+  universal: AdminArea[];
 }
 
+const POINT_ADMIN_CACHE = "adminPoint";
+const STATION_ADMIN_CACHE = "adminStation";
+const DIVISION_CACHE = "adminDivision";
+const SCAN_CACHE = "adminScan";
+
 const pointAdminCache = new Map<string, Promise<AdminArea[]>>();
-const persistedPointAdmins = adminStorageGetMap<AdminArea[]>("point");
 
 export function clearAdminCaches(): void {
   stationAdminCache.clear();
   pointAdminCache.clear();
   adminDivisionCache.clear();
   adminScanCache.clear();
+  persistentClear(POINT_ADMIN_CACHE);
+  persistentClear(STATION_ADMIN_CACHE);
+  persistentClear(DIVISION_CACHE);
+  persistentClear(SCAN_CACHE);
+}
+
+function isAdminAreaArray(v: unknown): v is AdminArea[] {
+  return (
+    Array.isArray(v) &&
+    v.every(
+      (a) =>
+        !!a &&
+        typeof a === "object" &&
+        typeof (a as AdminArea).id === "string" &&
+        typeof (a as AdminArea).name === "string" &&
+        typeof (a as AdminArea).level === "number",
+    )
+  );
+}
+
+function isAdminScanRecord(v: unknown): v is AdminScanRecord {
+  if (!v || typeof v !== "object") return false;
+  const r = v as AdminScanRecord;
+  const b = r.bbox;
+  return (
+    !!b &&
+    typeof b.south === "number" &&
+    typeof b.north === "number" &&
+    typeof b.west === "number" &&
+    typeof b.east === "number" &&
+    Array.isArray(r.ids) &&
+    r.ids.every((id) => typeof id === "string") &&
+    isAdminAreaArray(r.universal)
+  );
+}
+
+function scanRecordUsable(record: AdminScanRecord): boolean {
+  // Every scanned division must have its polygon loaded; otherwise fall back to a fresh scan.
+  return record.ids.every((id) => adminDivisionCache.has(id));
+}
+
+/**
+ * Resolve a point's full administrative hierarchy from a persisted board scan when the
+ * point lies inside the scanned bbox: universal enclosing divisions + point-in-polygon
+ * against every scanned division. Returns null when no usable scan covers the point.
+ */
+function resolvePointAdminsLocally(p: LatLng): AdminArea[] | null {
+  let best: AdminScanRecord | null = null;
+  let bestSpan = Infinity;
+  for (const record of Object.values(persistentEntries<AdminScanRecord>(SCAN_CACHE))) {
+    if (!isAdminScanRecord(record) || !scanRecordUsable(record)) continue;
+    const b = record.bbox;
+    if (p.lat < b.south || p.lat > b.north || p.lng < b.west || p.lng > b.east) continue;
+    const span = (b.north - b.south) * (b.east - b.west);
+    if (span < bestSpan) {
+      bestSpan = span;
+      best = record;
+    }
+  }
+  if (!best) return null;
+  const found = new Map<string, AdminArea>();
+  for (const a of best.universal) {
+    const k = adminAreaKey(a);
+    if (!found.has(k)) found.set(k, a);
+  }
+  for (const id of best.ids) {
+    const g = adminDivisionCache.get(id);
+    if (!g) continue;
+    if (p.lat < g.bounds.south || p.lat > g.bounds.north || p.lng < g.bounds.west || p.lng > g.bounds.east) continue;
+    if (pointInBoundary(g.rings, p)) {
+      const k = adminAreaKey(g.area);
+      if (!found.has(k)) found.set(k, g.area);
+    }
+  }
+  return found.size ? [...found.values()] : null;
 }
 
 export async function fetchPointAdmins(p: LatLng): Promise<AdminArea[]> {
   const key = `${p.lat.toFixed(5)},${p.lng.toFixed(5)}`;
   const existing = pointAdminCache.get(key);
   if (existing) return existing;
-  const saved = persistedPointAdmins[key];
-  if (Array.isArray(saved) && saved.length) {
+  const saved = persistentGet<AdminArea[]>(POINT_ADMIN_CACHE, key);
+  if (isAdminAreaArray(saved) && saved.length) {
     const hit = Promise.resolve(saved);
     pointAdminCache.set(key, hit);
+    return hit;
+  }
+  const local = resolvePointAdminsLocally(p);
+  if (local) {
+    const hit = Promise.resolve(local);
+    pointAdminCache.set(key, hit);
+    persistentSet(POINT_ADMIN_CACHE, key, local, 80);
     return hit;
   }
   const query = `[out:json][timeout:25];is_in(${p.lat.toFixed(6)},${p.lng.toFixed(6)})->.areas;area.areas${ADMIN_FILTER};out tags;`;
@@ -970,12 +1134,7 @@ export async function fetchPointAdmins(p: LatLng): Promise<AdminArea[]> {
         seen.add(k);
         areas.push({ level, id, name: tags.name || tags["name:en"] || `Area ${id}` });
       }
-      if (areas.length) {
-        persistedPointAdmins[key] = areas;
-        const keys = Object.keys(persistedPointAdmins);
-        while (keys.length > 80) delete persistedPointAdmins[keys.shift()!];
-        adminStorageSet("point", persistedPointAdmins);
-      }
+      if (areas.length) persistentSet(POINT_ADMIN_CACHE, key, areas, 80);
       return areas;
     })
     .catch((err) => {
@@ -1000,10 +1159,8 @@ interface AdminDivisionGeometry {
 
 const stationAdminCache = new Map<string, Promise<Array<AdminArea[] | null>>>();
 const adminDivisionCache = new Map<string, AdminDivisionGeometry>();
-const adminScanCache = new Map<string, Promise<string[]>>();
-const persistedStationAdmins = adminStorageGetMap<Array<AdminArea[] | null>>("station");
-const persistedDivisions = adminStorageGetMap<AdminDivisionGeometry>("division");
-for (const [id, geo] of Object.entries(persistedDivisions)) {
+const adminScanCache = new Map<string, Promise<AdminScanRecord>>();
+for (const [id, geo] of Object.entries(persistentEntries<AdminDivisionGeometry>(DIVISION_CACHE))) {
   if (
     geo &&
     geo.area &&
@@ -1019,17 +1176,12 @@ for (const [id, geo] of Object.entries(persistedDivisions)) {
 }
 
 function persistAdminDivisions(ids: string[]): void {
-  let changed = false;
+  const entries: Array<[string, AdminDivisionGeometry]> = [];
   for (const id of ids) {
     const geo = adminDivisionCache.get(id);
-    if (!geo) continue;
-    persistedDivisions[id] = geo;
-    changed = true;
+    if (geo) entries.push([id, geo]);
   }
-  if (!changed) return;
-  const keys = Object.keys(persistedDivisions);
-  while (keys.length > 80) delete persistedDivisions[keys.shift()!];
-  adminStorageSet("division", persistedDivisions);
+  if (entries.length) persistentSetMany(DIVISION_CACHE, entries, 120);
 }
 
 function areaIdFromRelationId(relId: number): string {
@@ -1058,16 +1210,24 @@ function ingestAdminRelation(el: OverpassElement, centerHint: LatLng): string | 
   return areaId;
 }
 
-/** Admin relations whose boundaries touch the padded board bbox (fast single query, cached). */
-async function scanAdminDivisions(bounds: Bounds, centerHint: LatLng): Promise<string[]> {
+/**
+ * Admin relations whose boundaries touch the padded board bbox, plus the enclosing
+ * ("universal") divisions of a reference point inside the board. One Overpass query for
+ * the scan + one point lookup at most, then persisted for local point resolution.
+ */
+async function scanAdminDivisions(bounds: Bounds, centerHint: LatLng, ref: LatLng): Promise<AdminScanRecord> {
   const queryBounds = padBounds(bounds, 0.2);
   const key = `${queryBounds.south.toFixed(4)},${queryBounds.west.toFixed(4)},${queryBounds.north.toFixed(4)},${queryBounds.east.toFixed(4)}`;
   let promise = adminScanCache.get(key);
   if (!promise) {
-    const bb = bboxStr(queryBounds);
-    const query = `[out:json][timeout:45];rel${ADMIN_FILTER}(${bb});out geom;`;
-    promise = runOverpass(query, 45000, { nonEmpty: true })
-      .then((elements) => {
+    const saved = persistentGet<AdminScanRecord>(SCAN_CACHE, key);
+    if (isAdminScanRecord(saved) && scanRecordUsable(saved)) {
+      promise = Promise.resolve(saved);
+    } else {
+      const bb = bboxStr(queryBounds);
+      const query = `[out:json][timeout:45];rel${ADMIN_FILTER}(${bb});out geom;`;
+      promise = (async () => {
+        const elements = await runOverpass(query, 45000, { nonEmpty: true });
         const ids: string[] = [];
         for (const el of elements) {
           const id = ingestAdminRelation(el, centerHint);
@@ -1075,12 +1235,22 @@ async function scanAdminDivisions(bounds: Bounds, centerHint: LatLng): Promise<s
         }
         const unique = [...new Set(ids)];
         persistAdminDivisions(unique);
-        return unique;
-      })
-      .catch((err) => {
+        // The reference point is inside the board; any division containing it whose border
+        // doesn't touch the padded bbox must contain the whole bbox.
+        const refAreas = await fetchPointAdmins(ref);
+        const idSet = new Set(unique);
+        const record: AdminScanRecord = {
+          bbox: queryBounds,
+          ids: unique,
+          universal: refAreas.filter((a) => !idSet.has(a.id)),
+        };
+        persistentSet(SCAN_CACHE, key, record, 8);
+        return record;
+      })().catch((err) => {
         adminScanCache.delete(key);
         throw err;
       });
+    }
     adminScanCache.set(key, promise);
   }
   return promise;
@@ -1123,21 +1293,17 @@ export async function fetchStationAdmins(stations: TransitStation[], bounds: Bou
   const key = `${boundsKey(bounds)}|${stations.length}|${stations[0]?.id ?? ""}|${stations[stations.length - 1]?.id ?? ""}`;
   if (force) {
     stationAdminCache.delete(key);
-    delete persistedStationAdmins[key];
-    adminStorageSet("station", persistedStationAdmins);
+    persistentDelete(STATION_ADMIN_CACHE, key);
   }
   let promise = stationAdminCache.get(key);
   if (!promise) {
-    const saved = persistedStationAdmins[key];
-    if (Array.isArray(saved)) {
+    const saved = persistentGet<Array<AdminArea[] | null>>(STATION_ADMIN_CACHE, key);
+    if (Array.isArray(saved) && saved.length === stations.length) {
       promise = Promise.resolve(saved);
     } else {
       promise = fetchStationAdminsUncached(stations, bounds)
         .then((result) => {
-          persistedStationAdmins[key] = result;
-          const keys = Object.keys(persistedStationAdmins);
-          while (keys.length > 2) delete persistedStationAdmins[keys.shift()!];
-          adminStorageSet("station", persistedStationAdmins);
+          persistentSet(STATION_ADMIN_CACHE, key, result, 6);
           return result;
         })
         .catch((err) => {
@@ -1158,7 +1324,12 @@ export async function fetchStationAdmins(stations: TransitStation[], bounds: Bou
  */
 export async function prefetchAdminData(stations: TransitStation[], bounds: Bounds, seeker: LatLng, center: LatLng): Promise<void> {
   try {
-    const [stationAdmins, seekerAreas] = await Promise.all([fetchStationAdmins(stations, bounds), fetchPointAdmins(seeker)]);
+    // Ensure the board scan exists first: it persists the scanned divisions + universal
+    // enclosing areas, so the seeker's hierarchy (and every later station on Move)
+    // resolves locally even if the station-hierarchy result itself came from cache.
+    if (stations.length) await scanAdminDivisions(bounds, boundsCenter(bounds), { lat: stations[0].lat, lng: stations[0].lng });
+    const stationAdmins = await fetchStationAdmins(stations, bounds);
+    const seekerAreas = await fetchPointAdmins(seeker);
     const byRank = new Map<number, Map<string, AdminArea>>();
     const add = (rank: number, area: AdminArea | null) => {
       if (!area) return;
@@ -1192,13 +1363,12 @@ async function fetchStationAdminsUncached(stations: TransitStation[], bounds: Bo
   if (!stations.length) return [];
   const centerHint = boundsCenter(bounds);
   const ref = { lat: stations[0].lat, lng: stations[0].lng };
-  // Scan divisions whose borders touch the board bbox, and get the enclosing hierarchy
-  // of one point on the board. Any enclosing area whose border doesn't touch the bbox
-  // covers the entire bbox, so it applies to all stations.
-  const [scanIds, refAreas] = await Promise.all([scanAdminDivisions(bounds, centerHint), fetchPointAdmins(ref)]);
-  const scanSet = new Set(scanIds);
-  const scanned = scanIds.map((id) => adminDivisionCache.get(id)).filter((g): g is AdminDivisionGeometry => !!g);
-  const universal = refAreas.filter((a) => !scanSet.has(a.id));
+  // Scan divisions whose borders touch the board bbox, plus the enclosing hierarchy of one
+  // point on the board. Any enclosing area whose border doesn't touch the bbox covers the
+  // entire bbox, so it applies to all stations.
+  const scan = await scanAdminDivisions(bounds, centerHint, ref);
+  const scanned = scan.ids.map((id) => adminDivisionCache.get(id)).filter((g): g is AdminDivisionGeometry => !!g);
+  const universal = scan.universal;
 
   return stations.map((st) => {
     const found = new Map<string, AdminArea>();
@@ -1222,21 +1392,41 @@ async function fetchStationAdminsUncached(stations: TransitStation[], bounds: Bo
 // Weather (Open-Meteo)
 // ---------------------------------------------------------------------------
 const WEATHER_K = 8;
+const WEATHER_TTL_MS = 20 * 60 * 1000;
 const weatherCache = new Map<string, Promise<WeatherTable>>();
 
 export function clearWeatherCache(): void {
   weatherCache.clear();
+  persistentClear("weather");
 }
 
 export async function getWeatherTable(bounds: Bounds, force = false): Promise<WeatherTable> {
   const key = boundsKey(bounds);
-  if (force) weatherCache.delete(key);
+  if (force) {
+    weatherCache.delete(key);
+    persistentDelete("weather", key);
+  }
   const existing = weatherCache.get(key);
   if (existing) return existing;
-  const promise = fetchWeather(bounds).catch((err) => {
-    weatherCache.delete(key);
-    throw err;
-  });
+  if (!force) {
+    // Weather is time-sensitive, so the browser cache is only reused for a short window
+    // (covering moving around / reopening the question during the same round).
+    const saved = persistentGet<{ at: number; table: WeatherTable }>("weather", key);
+    if (saved && Date.now() - saved.at < WEATHER_TTL_MS && saved.table?.values) {
+      const hit = Promise.resolve(saved.table);
+      weatherCache.set(key, hit);
+      return hit;
+    }
+  }
+  const promise = fetchWeather(bounds)
+    .then((table) => {
+      persistentSet("weather", key, { at: Date.now(), table }, 4);
+      return table;
+    })
+    .catch((err) => {
+      weatherCache.delete(key);
+      throw err;
+    });
   weatherCache.set(key, promise);
   return promise;
 }

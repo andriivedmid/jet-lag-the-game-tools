@@ -4,6 +4,7 @@ import {
   clearAdminCaches,
   clearPoiCache,
   fetchAdminGeometries,
+  fetchPointAdmins,
   fetchPois,
   fetchStationAdmins,
   isInactiveStation,
@@ -223,6 +224,33 @@ describe("administrative divisions from local boundary geometry", () => {
     expect(geoms[COUNTRY.id]?.length).toBeGreaterThan(0);
     expect(geoms[COUNTY_A.id]?.length).toBeGreaterThan(0);
   });
+
+  it("resolves admins for a moved hideout or seeker locally from the cached board scan", async () => {
+    const relations = [
+      adminRelation(600, 6, "County A", boxRing(37.775, -122.425, 37.785, -122.415)),
+      adminRelation(601, 6, "County B", boxRing(37.755, -122.435, 37.765, -122.425)),
+      adminRelation(2, 2, "Countryland", boxRing(37.70, -122.50, 37.85, -122.30)),
+    ];
+    const fetchMock = vi.fn(async (_url: unknown, init?: { body?: string }) => {
+      const body = decodeURIComponent(String(init?.body ?? ""));
+      const elements = body.includes("is_in(")
+        ? [COUNTRY, STATE, COUNTY_A].map(areaElement)
+        : relations.filter((r) => r.id !== 2);
+      return new Response(JSON.stringify({ elements }), { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await fetchStationAdmins(stations, bounds);
+    const callsAfterScan = fetchMock.mock.calls.length;
+
+    // Moving the hideout to either station, or the seeker to any point inside the scanned
+    // area, must not hit Overpass again.
+    const atA = await fetchPointAdmins({ lat: 37.78, lng: -122.42 });
+    const atB = await fetchPointAdmins({ lat: 37.76, lng: -122.43 });
+    expect(atA.map((a) => a.name).sort()).toEqual(["Countryland", "County A", "State"]);
+    expect(atB.map((a) => a.name).sort()).toEqual(["Countryland", "County B", "State"]);
+    expect(fetchMock.mock.calls.length).toBe(callsAfterScan);
+  });
 });
 
 describe("POI search beyond the board", () => {
@@ -257,22 +285,40 @@ describe("POI search beyond the board", () => {
   });
 
   it("fetches every POI within a Tentacles reach even when it lies outside the board", async () => {
+    // Seekers stand inside the board; the museum lies just outside it but within reach.
+    const reachBounds: Bounds = { south: 37.76, west: -122.43, north: 37.78, east: -122.40 };
     const poi = { type: "node", id: 7, lat: 37.77, lon: -122.38, tags: { name: "Reach Museum", tourism: "museum" } };
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (_url: unknown, init?: { body?: string }) => {
-        const body = decodeURIComponent(String(init?.body ?? ""));
-        const m = body.match(/\((-?\d+\.\d+),(-?\d+\.\d+),(-?\d+\.\d+),(-?\d+\.\d+)\)/);
-        const elements: unknown[] = [];
-        if (m) {
-          const [south, west, north, east] = m.slice(1).map(Number);
-          if (poi.lat >= south && poi.lat <= north && poi.lon >= west && poi.lon <= east) elements.push(poi);
-        }
-        return new Response(JSON.stringify({ elements }), { status: 200, headers: { "Content-Type": "application/json" } });
-      }),
-    );
-    const res = await fetchPois("museum", bounds, false, { reach: { center: { lat: 37.77, lng: -122.4 }, radiusM: 3000 } });
+    const fetchMock = vi.fn(async (_url: unknown, init?: { body?: string }) => {
+      const body = decodeURIComponent(String(init?.body ?? ""));
+      const m = body.match(/\((-?\d+\.\d+),(-?\d+\.\d+),(-?\d+\.\d+),(-?\d+\.\d+)\)/);
+      const elements: unknown[] = [];
+      if (m) {
+        const [south, west, north, east] = m.slice(1).map(Number);
+        if (poi.lat >= south && poi.lat <= north && poi.lon >= west && poi.lon <= east) elements.push(poi);
+      }
+      return new Response(JSON.stringify({ elements }), { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const res = await fetchPois("museum", reachBounds, false, { reach: { center: { lat: 37.77, lng: -122.41 }, radiusM: 3000 } });
     expect(res.features.map((f) => f.name)).toContain("Reach Museum");
+    // Moving the seekers within the board reuses the cached reach lookup.
+    const calls = fetchMock.mock.calls.length;
+    const moved = await fetchPois("museum", reachBounds, false, { reach: { center: { lat: 37.765, lng: -122.415 }, radiusM: 3000 } });
+    expect(moved.features.map((f) => f.name)).toContain("Reach Museum");
+    expect(fetchMock.mock.calls.length).toBe(calls);
+  });
+
+  it("does not refetch golf courses when the seekers move inside the board", async () => {
+    const elements = [{ type: "node", id: 5, lat: 37.77, lon: -122.42, tags: { name: "City Golf", leisure: "golf_course" } }];
+    const fetchMock = vi.fn(
+      async () => new Response(JSON.stringify({ elements }), { status: 200, headers: { "Content-Type": "application/json" } }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const first = await fetchPois("golf-course", bounds, false, { points: [{ lat: 37.765, lng: -122.42 }] });
+    const calls = fetchMock.mock.calls.length;
+    const second = await fetchPois("golf-course", bounds, false, { points: [{ lat: 37.775, lng: -122.415 }] });
+    expect(second.features).toEqual(first.features);
+    expect(fetchMock.mock.calls.length).toBe(calls);
   });
 
   it("ignores zoo exhibits and clusters nearby parks into one feature", async () => {
