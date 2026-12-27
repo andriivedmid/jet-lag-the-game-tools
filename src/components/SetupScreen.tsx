@@ -21,7 +21,7 @@ import {
 import { useGame } from "../store";
 import type { GameConfig, GameSize, LatLng, Mode, TransitKind, TransitStation, Units } from "../types";
 import { PLACE_PRESETS } from "../data/presets";
-import { TRANSIT_FILTERS, matchesTransitTypes, normalizeTransitTypes } from "../data/transit";
+import { TRANSIT_FILTERS, activeStationsForTypes, normalizeTransitTypes } from "../data/transit";
 import {
   SIZE_META,
   boundsFor,
@@ -105,14 +105,13 @@ export default function SetupScreen() {
   const sortedBoard = useMemo(() => [...leaderboard].sort((a, b) => b.totalSec - a.totalSec), [leaderboard]);
   const presetMatch = cityMode ? PLACE_PRESETS.find((p) => p.osmId === cfg.boundaryOsmId) : undefined;
   const activeTypes = useMemo(() => normalizeTransitTypes(cfg.transitTypes), [cfg.transitTypes]);
-  // Stations in play = loaded stations matching the selected transit types.
-  const stations = useMemo(
-    () => allStations.filter((s) => matchesTransitTypes(s.kind, activeTypes)),
-    [allStations, activeTypes],
-  );
+  // Stations in play = loaded stations matching the selected transit types. On boards with
+  // express/light-rail trams (e.g. Kyiv T1–T5) "Trams" only includes those stations, not
+  // ordinary on-street tram stops; street-tram-only boards still use their tram stops.
+  const stations = useMemo(() => activeStationsForTypes(allStations, activeTypes), [allStations, activeTypes]);
   const typeCounts = useMemo(() => {
     const counts: Partial<Record<TransitKind, number>> = {};
-    for (const f of TRANSIT_FILTERS) counts[f.key] = allStations.filter((s) => matchesTransitTypes(s.kind, [f.key])).length;
+    for (const f of TRANSIT_FILTERS) counts[f.key] = activeStationsForTypes(allStations, [f.key]).length;
     return counts;
   }, [allStations]);
 
@@ -842,8 +841,9 @@ export default function SetupScreen() {
                 })}
               </div>
               <p className="transit-filter-note">
-                Trains = railway stations &amp; halts · Metro = subway stations · Trams = tram &amp; light-rail stops and stations · Buses = bus stations &amp; bus stops ·
-                Ferries = ferry terminals · Aerial &amp; other = cable cars, aerial tramways and other transit stations.
+                Trains = railway stations &amp; halts · Metro = subway stations · Trams = light-rail / express tram stations (street tram stops are used only
+                where no express network is mapped) · Buses = bus stations &amp; bus stops · Ferries = ferry terminals · Aerial &amp; other = cable cars, aerial
+                tramways and other transit stations.
               </p>
             </div>
 

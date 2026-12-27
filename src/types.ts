@@ -66,6 +66,8 @@ export interface TransitStation {
   lat: number;
   lng: number;
   kind: TransitKind;
+  /** For trams: express/light-rail stations vs ordinary on-street tram stops. */
+  tramService?: "express" | "street";
   operator?: string;
 }
 

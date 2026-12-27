@@ -10,6 +10,7 @@ import {
   normalizeStations,
   stationKind,
   stationQuery,
+  tramServiceOf,
   type OverpassElement,
 } from "./external";
 import type { AdminArea, Bounds, TransitStation } from "../types";
@@ -39,6 +40,14 @@ describe("station classification", () => {
     expect(stationKind({ railway: "tram_stop", highway: "bus_stop", tram: "yes" })).toBe("tram");
     expect(stationKind({ amenity: "ferry_terminal", station: "ferry" })).toBe("ferry");
     expect(stationKind({ aerialway: "station", railway: "station" })).toBe("aerial");
+  });
+
+  it("distinguishes express/light-rail tram stations from ordinary street tram stops", () => {
+    expect(tramServiceOf({ railway: "station", station: "light_rail" })).toBe("express");
+    expect(tramServiceOf({ railway: "tram_stop", light_rail: "yes" })).toBe("express");
+    expect(tramServiceOf({ railway: "tram_stop", tram: "yes" })).toBe("street");
+    expect(tramServiceOf({ railway: "tram_stop", station: "tram" })).toBe("street");
+    expect(tramServiceOf({ railway: "station", station: "tram" })).toBe("express");
   });
 
   it("flags construction, disused, proposed and abandoned stations", () => {
@@ -83,6 +92,16 @@ describe("station normalization and deduplication", () => {
     expect(stations.filter((s) => s.kind === "tram").map((s) => s.name).sort()).toEqual(["Industrialna", "Raiduzhnyi"]);
     expect(stations.filter((s) => s.kind === "rail").map((s) => s.name).sort()).toEqual(["Raiduzhnyi", "Vagonne Depo"]);
     expect(stations.filter((s) => s.kind === "other").map((s) => s.name)).toEqual(["Lower station"]);
+  });
+
+  it("keeps an express tram station separate from a nearby street tram stop", () => {
+    const elements: OverpassElement[] = [
+      el(1, 50.45, 30.52, { railway: "station", station: "light_rail", light_rail: "yes", name: "Politekhnichna" }),
+      el(2, 50.4501, 30.52005, { railway: "tram_stop", tram: "yes", name: "Street stop" }), // ~13 m away
+    ];
+    const { stations } = normalizeStations(elements, { lat: 50.45, lng: 30.52 }, 5, false);
+    expect(stations).toHaveLength(2);
+    expect(stations.map((s) => s.tramService).sort()).toEqual(["express", "street"]);
   });
 
   it("merges same-kind duplicates within 120 m and keeps distinct tram stops", () => {

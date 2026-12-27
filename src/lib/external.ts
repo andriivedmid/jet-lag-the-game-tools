@@ -609,6 +609,16 @@ export function stationKind(tags: Record<string, string>): TransitKind {
   return "other";
 }
 
+/** Distinguish express tram / light-rail stations from ordinary on-street tram stops. */
+export function tramServiceOf(tags: Record<string, string>): "express" | "street" {
+  const station = (tags.station ?? "").toLowerCase();
+  const railway = (tags.railway ?? "").toLowerCase();
+  const lightRail = (tags.light_rail ?? "").toLowerCase();
+  if (station === "light_rail" || lightRail === "yes") return "express";
+  if (station === "tram" && railway !== "tram_stop") return "express";
+  return "street";
+}
+
 export function stationEmoji(kind: TransitKind): string {
   switch (kind) {
     case "rail":
@@ -661,6 +671,7 @@ export function normalizeStations(
       lat,
       lng,
       kind,
+      ...(kind === "tram" ? { tramService: tramServiceOf(tags) } : {}),
       operator: tags.operator || tags.network || undefined,
       priority: KIND_PRIORITY[kind],
       named: !!(tags.name || tags["name:en"]),
@@ -672,10 +683,11 @@ export function normalizeStations(
   const stepLat = 110 / 111195;
   const stepLng = stepLat / Math.max(0.2, Math.cos((center.lat * Math.PI) / 180));
   const buckets = new Map<string, number[]>();
-  const bucketKey = (kind: TransitKind, cx: number, cy: number) => `${kind}:${cx}:${cy}`;
+  const serviceOf = (s: TransitStation) => (s.kind === "tram" ? s.tramService ?? "street" : "");
+  const bucketKey = (kind: TransitKind, cx: number, cy: number, service: string) => `${kind}:${service}:${cx}:${cy}`;
   const putInBucket = (idx: number) => {
     const m = merged[idx];
-    const key = bucketKey(m.kind, Math.floor(m.lat / stepLat), Math.floor(m.lng / stepLng));
+    const key = bucketKey(m.kind, Math.floor(m.lat / stepLat), Math.floor(m.lng / stepLng), serviceOf(m));
     const list = buckets.get(key);
     if (list) list.push(idx);
     else buckets.set(key, [idx]);
@@ -684,12 +696,14 @@ export function normalizeStations(
     // Only collapse duplicates of the same mode. A metro station, tram stop and
     // mainline halt at one interchange are distinct stations — merging across
     // kinds used to hide metro/tram stops behind nearby train platforms.
+    // Express tram stations and street tram stops are also kept separate.
     const cx = Math.floor(cand.lat / stepLat);
     const cy = Math.floor(cand.lng / stepLng);
+    const service = serviceOf(cand);
     let dupIndex = -1;
     outer: for (let dx = -2; dx <= 2; dx++) {
       for (let dy = -2; dy <= 2; dy++) {
-        const list = buckets.get(bucketKey(cand.kind, cx + dx, cy + dy));
+        const list = buckets.get(bucketKey(cand.kind, cx + dx, cy + dy, service));
         if (!list) continue;
         for (const idx of list) {
           if (haversineMeters(merged[idx], cand) < 120) {

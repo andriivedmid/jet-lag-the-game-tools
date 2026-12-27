@@ -11,7 +11,7 @@ export interface TransitFilterMeta {
 export const TRANSIT_FILTERS: TransitFilterMeta[] = [
   { key: "rail", label: "Trains", emoji: "🚆", blurb: "Railway stations & halts" },
   { key: "subway", label: "Metro", emoji: "🚇", blurb: "Subway & underground stations" },
-  { key: "tram", label: "Trams", emoji: "🚊", blurb: "Tram & light-rail stops and stations" },
+  { key: "tram", label: "Trams", emoji: "🚊", blurb: "Light-rail & express tram stations" },
   { key: "bus", label: "Buses", emoji: "🚌", blurb: "Bus stations & bus stops" },
   { key: "ferry", label: "Ferries", emoji: "⛴️", blurb: "Ferry terminals" },
   { key: "other", label: "Aerial & other", emoji: "🚠", blurb: "Aerial tramways & other stations" },
@@ -41,4 +41,23 @@ export function matchesTransitTypes(kind: TransitKind, types: TransitKind[] | un
 
 export function transitFilterLabel(key: TransitKind): string {
   return TRANSIT_FILTERS.find((f) => f.key === key)?.label ?? key;
+}
+
+/**
+ * Filter stations for the enabled transit types. When a board has an express/light-rail
+ * tram network (OSM station=light_rail / light_rail=yes), "Trams" means those stations —
+ * not every on-street tram stop. Boards whose trams are only mapped as ordinary tram stops
+ * keep using those stops as their tram network.
+ */
+export function activeStationsForTypes<T extends { kind: TransitKind; tramService?: "express" | "street" }>(
+  stations: T[],
+  types: TransitKind[] | undefined,
+): T[] {
+  const enabled = normalizeTransitTypes(types);
+  const hasExpressTram = stations.some((s) => s.kind === "tram" && s.tramService !== "street");
+  return stations.filter((s) => {
+    if (!matchesTransitTypes(s.kind, enabled)) return false;
+    if (s.kind === "tram" && s.tramService === "street" && hasExpressTram) return false;
+    return true;
+  });
 }

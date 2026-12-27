@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { DEFAULT_TRANSIT_TYPES, TRANSIT_FILTERS, matchesTransitTypes, normalizeTransitTypes, transitFilterLabel } from "./transit";
+import { DEFAULT_TRANSIT_TYPES, TRANSIT_FILTERS, activeStationsForTypes, matchesTransitTypes, normalizeTransitTypes, transitFilterLabel } from "./transit";
 
 describe("transit type filter", () => {
   it("exposes trains, metro, trams, buses, ferries and other/aerial", () => {
@@ -27,5 +27,16 @@ describe("transit type filter", () => {
     // An undefined/empty filter behaves like "everything on" rather than disabling all stations.
     expect(matchesTransitTypes("subway", undefined)).toBe(true);
     expect(matchesTransitTypes("bus", [])).toBe(true);
+  });
+
+  it("uses express/light-rail trams when the board has them, falling back to street tram stops otherwise", () => {
+    const express = { id: "e", kind: "tram" as const, tramService: "express" as const };
+    const street = { id: "s", kind: "tram" as const, tramService: "street" as const };
+    const metro = { id: "m", kind: "subway" as const };
+    expect(activeStationsForTypes([metro, express, street], ["tram"]).map((s) => s.id)).toEqual(["e"]);
+    expect(activeStationsForTypes([metro, express, street], ["subway", "tram"]).map((s) => s.id)).toEqual(["m", "e"]);
+    // A board whose trams are only mapped as ordinary street stops keeps them under Trams.
+    expect(activeStationsForTypes([metro, street], ["tram"]).map((s) => s.id)).toEqual(["s"]);
+    expect(activeStationsForTypes([metro, express, street], ["subway"]).map((s) => s.id)).toEqual(["m"]);
   });
 });
