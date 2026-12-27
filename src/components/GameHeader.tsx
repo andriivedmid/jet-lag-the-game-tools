@@ -36,7 +36,7 @@ export default function GameHeader() {
   const clockActive = phase === "seeking" || phase === "endgame";
   const place = config.center.label.split(",")[0];
   const playMode = config.playMode ?? "sandbox";
-  const roleLocked = playMode === "play";
+  const roleLocked = playMode === "play" || playMode === "try";
 
   const leave = () => {
     setMenuOpen(false);
@@ -112,10 +112,10 @@ export default function GameHeader() {
             <Sparkles size={13} /> Try · auto answers + travel time
           </span>
         )}
-        {playMode === "play" && (
+        {roleLocked && (
           <span className={`play-role-chip ${role}`}>
             {role === "seeker" ? <Crosshair size={13} /> : <Eye size={13} />}
-            {role === "seeker" ? "Seeker device" : "Hider device"}
+            {playMode === "try" ? "Try" : "Play"} · {role === "seeker" ? "Seeker device" : "Hider device"}
           </span>
         )}
 

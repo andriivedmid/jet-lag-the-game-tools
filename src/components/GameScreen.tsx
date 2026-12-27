@@ -25,11 +25,12 @@ export default function GameScreen() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [board?.stations, board?.bounds, config?.center.lat, config?.center.lng]);
 
-  // Play mode: the device whose role matches the chosen Play role hosts the lobby; the
-  // guest joins from the invite link and gets the opposite role automatically.
+  // Play and Try are two-device modes: the device whose role matches the chosen role hosts
+  // the lobby; the guest joins from the invite link and gets the opposite role automatically.
   useEffect(() => {
     if (!config || !board) return;
-    if ((config.playMode ?? "sandbox") !== "play") return;
+    const mode = config.playMode ?? "sandbox";
+    if (mode !== "play" && mode !== "try") return;
     const hostRole = config.playRole ?? "seeker";
     if (role !== hostRole) return;
     const lobby = useLobby.getState();

@@ -655,6 +655,8 @@ export default function SetupScreen() {
   const radiusDisplay = cfg.units === "metric" ? `${cfg.radiusKm < 10 ? cfg.radiusKm.toFixed(1) : Math.round(cfg.radiusKm)} km` : `${(cfg.radiusKm * 0.621371).toFixed(cfg.radiusKm < 10 ? 1 : 0)} mi`;
   const modeMeta = MODE_META[cfg.mode];
   const sizeMeta = SIZE_META[cfg.size];
+  const playMode = cfg.playMode ?? "play";
+  const twoDeviceMode = playMode === "play" || playMode === "try";
   const radiusSlider = Math.round((Math.log(cfg.radiusKm / 0.5) / Math.log(240)) * 1000);
 
   return (
@@ -720,13 +722,14 @@ export default function SetupScreen() {
                 );
               })}
             </div>
-            {(cfg.playMode ?? "play") === "play" && (
+            {twoDeviceMode && (
               <div className="play-role-picker">
                 <div>
                   <strong>This device plays as</strong>
                   <p>
-                    Each side only gets its own screen — no role switching and no instant answers. Start the round to open a lobby, then the other player joins with
-                    the lobby code from their own browser or device.
+                    {playMode === "try"
+                      ? "Try is still a two-person game: each player gets their own device and fixed side. Instant answers run on the seeker's side, card draws happen on the hider's device, and both share the lobby."
+                      : "Each side only gets its own screen — no role switching and no instant answers. Start the round to open a lobby, then the other player joins with the lobby code from their own browser or device."}
                   </p>
                 </div>
                 <div className="units-toggle role" role="group" aria-label="Your role in Play mode">
@@ -743,13 +746,13 @@ export default function SetupScreen() {
                 </div>
               </div>
             )}
-            {(cfg.playMode ?? "play") === "play" && (
+            {twoDeviceMode && (
               <div className="lobby-join">
                 <div>
-                  <strong>Join a friend&apos;s lobby</strong>
+                  <strong>Join a friend&apos;s {playMode === "try" ? "Try" : "Play"} lobby</strong>
                   <p>
-                    The host starts a Play round and shares the 5-character lobby code (or invite link). You join on your own browser/device as the{" "}
-                    <em>other</em> role and the game syncs automatically.
+                    The host starts a {playMode === "try" ? "Try" : "Play"} round and shares the 5-character lobby code (or invite link). You join on your own
+                    browser/device as the <em>other</em> role and the game syncs automatically.
                   </p>
                 </div>
                 <div className="lobby-join-row">
@@ -1225,7 +1228,7 @@ export default function SetupScreen() {
               </div>
             </div>
 
-            {(cfg.playMode ?? "play") === "sandbox" ? (
+            {playMode === "sandbox" ? (
               <label className="answer-mode">
                 <input type="checkbox" checked={autoAnswer} onChange={(e) => setAutoAnswer(e.target.checked)} />
                 <span className="switch-ui" aria-hidden="true" />
@@ -1238,10 +1241,10 @@ export default function SetupScreen() {
               <div className="answer-mode locked">
                 <span className="switch-ui" aria-hidden="true" />
                 <span>
-                  <strong>Instant answers: {(cfg.playMode ?? "play") === "try" ? "always on" : "off"}</strong>
+                  <strong>Instant answers: {playMode === "try" ? "always on" : "off"}</strong>
                   <em>
-                    {(cfg.playMode ?? "play") === "try"
-                      ? "Try mode answers automatically from the hider's spot and adds the answer-time penalty to the clock."
+                    {playMode === "try"
+                      ? "Try mode answers automatically on the seeker's device from the hider's synced spot and adds the answer-time penalty to the clock; the hider still picks cards on their own device."
                       : "In Play mode the seekers ask and wait; the hider gets the question on their own device, confirms the suggested answer, then draws cards."}
                   </em>
                 </span>

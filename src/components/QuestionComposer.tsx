@@ -89,6 +89,8 @@ export default function QuestionComposer({ def }: { def: QuestionDef }) {
   }, [def.custom, customDistance, config.units]);
 
   const pending = useMemo(() => buildPending(def, baseState, custom ? { meters: custom.meters, label: custom.label } : undefined), [def, baseState, custom]);
+  const playMode = config.playMode ?? "sandbox";
+  const twoDeviceMode = playMode === "play" || playMode === "try";
 
   // Compute the map region where each possible answer option would be true (e.g. wind
   // speed Higher/Lower/Equal contours, matching Voronoi/polygon regions, buffers).
@@ -403,8 +405,9 @@ export default function QuestionComposer({ def }: { def: QuestionDef }) {
     if (fresh.autoAnswer) {
       if (isAutoComputableKind(pq.kind, !!pq.params.poiKey)) {
         await answerPending();
-      } else {
-        // Photos and field questions need the hider's manual input.
+      } else if (!twoDeviceMode) {
+        // Photos and field questions need the hider's manual input (Sandbox only; in
+        // Play/Try the hider answers on their own device).
         useGame.getState().setRole("hider");
         setPickMode(null);
       }
@@ -412,7 +415,6 @@ export default function QuestionComposer({ def }: { def: QuestionDef }) {
   };
 
   const catMeta = CATEGORY_META[def.category];
-  const playMode = config.playMode ?? "sandbox";
   const rewardLines = rewardPreviewLines(config.mode, pending);
   const poiMeta = def.poi ? POI_META[def.poi] : null;
   const weatherMeta = def.weather ? WEATHER_META[def.weather] : null;
@@ -659,10 +661,12 @@ export default function QuestionComposer({ def }: { def: QuestionDef }) {
             {playMode === "play"
               ? "The question is sent to the hider's device. They see a suggested truthful answer, confirm it once they've answered you, and then draw cards. The board updates automatically."
               : playMode === "try" && autoAnswer && autoComputable
-                ? `Try mode auto-answers from the hider's spot, chops the board and adds ${config.size === "large" ? 20 : 10} min to the clock.`
-                : autoAnswer && autoComputable
-                  ? "Instant answers is on: the app answers from the hider's spot, chops the board and deals cards right away."
-                  : "The question goes to the hider. Switch to Hider view to Veto, Randomize or answer truthfully."}
+                ? `Try mode auto-answers from the hider's spot, chops the board and adds ${config.size === "large" ? 20 : 10} min to the clock. Card picks happen on the hider's device.`
+                : playMode === "try"
+                  ? "Field checks wait for the hider's device: they answer on the ground, confirm, then pick cards. The board updates automatically."
+                  : autoAnswer && autoComputable
+                    ? "Instant answers is on: the app answers from the hider's spot, chops the board and deals cards right away."
+                    : "The question goes to the hider. Switch to Hider view to Veto, Randomize or answer truthfully."}
           </span>
         </div>
       )}

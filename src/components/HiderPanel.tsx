@@ -401,7 +401,7 @@ export default function HiderPanel() {
 
         {(phase === "seeking" || phase === "endgame") && draws.length === 0 && !pendingQuestion && (
           <section className="end-section">
-            {playMode !== "play" && (
+            {playMode !== "play" && playMode !== "try" && (
               <button type="button" className="btn ghost wide back-to-seek" onClick={() => setRole("seeker")}>
                 <Eye size={16} /> Back to Seeker view
               </button>
@@ -447,9 +447,13 @@ function HiderPendingCard({ pending }: { pending: PendingQuestion }) {
   const answerPending = useGame((s) => s.answerPending);
   const vetoPending = useGame((s) => s.vetoPending);
   const randomizePending = useGame((s) => s.randomizePending);
+  const autoAnswer = useGame((s) => s.autoAnswer);
   const playMode = config.playMode ?? "sandbox";
 
   const manual = pendingUsesManualInput(pending);
+  // In Try mode auto-solvable questions are answered on the seeker's device; the hider
+  // device only handles the resulting card draw and manual field checks.
+  const autoElsewhere = playMode === "try" && autoAnswer && !manual;
   const options = manual ? manualAnswerOptions(pending) : [];
   const [preview, setPreview] = useState<{ loading: boolean; error: string | null; data: AnswerComputation | null }>({
     loading: !manual,
@@ -459,7 +463,7 @@ function HiderPendingCard({ pending }: { pending: PendingQuestion }) {
   const [retryTick, setRetryTick] = useState(0);
 
   useEffect(() => {
-    if (manual) {
+    if (manual || autoElsewhere) {
       setPreview({ loading: false, error: null, data: null });
       return;
     }
@@ -483,7 +487,7 @@ function HiderPendingCard({ pending }: { pending: PendingQuestion }) {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pending.id, hider.lat, hider.lng, config.units, config.mode, config.size, board.bounds, board.stations, retryTick, manual]);
+  }, [pending.id, hider.lat, hider.lng, config.units, config.mode, config.size, board.bounds, board.stations, retryTick, manual, autoElsewhere]);
 
   const vetoCount = hand.filter((c) => getCard(c.defId).power === "veto").length;
   const randomizeCount = hand.filter((c) => getCard(c.defId).power === "randomize").length;
@@ -514,7 +518,16 @@ function HiderPendingCard({ pending }: { pending: PendingQuestion }) {
         </div>
       </div>
 
-      {manual ? (
+      {autoElsewhere ? (
+        <div className="pending-waiting">
+          <div className="typing-dots">
+            <span />
+            <span />
+            <span />
+          </div>
+          <p>Try mode is answering this question automatically on the seeker&apos;s device…</p>
+        </div>
+      ) : manual ? (
         <div className="manual-answer">
           <div className="answer-reveal neutral">
             <span className="answer-kicker">{pending.kind === "photo" ? "YOUR PHOTO ANSWER" : "FIELD CHECK"}</span>
@@ -538,7 +551,7 @@ function HiderPendingCard({ pending }: { pending: PendingQuestion }) {
                 }}
               >
                 {isBusy && i === 0 ? <LoaderCircle size={16} className="spin" /> : i === 0 ? <Check size={16} /> : <X size={16} />}
-                {busy ?? (playMode === "play" ? `${opt.label} · confirm & draw cards` : opt.label)}
+                {busy ?? (playMode === "play" || playMode === "try" ? `${opt.label} · confirm & draw cards` : opt.label)}
               </button>
             ))}
           </div>

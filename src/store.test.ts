@@ -864,6 +864,9 @@ describe("play modes", () => {
     expect(s.elapsedSec - before).toBe(10 * 60);
     expect(s.history[0].detail).toContain("+10 min");
     expect(s.autoAnswer).toBe(true);
+    expect(s.role).toBe("seeker"); // Try is two-device: the seeker device never jumps to the hider
+    s.setRole("hider");
+    expect(useGame.getState().role).toBe("seeker"); // role locked in Try just like Play
     s.setAutoAnswer(false);
     expect(useGame.getState().autoAnswer).toBe(true);
   });

@@ -93,7 +93,7 @@ export default function SeekerPanel() {
   const remainingPct = board.total > 0 ? (board.remaining / board.total) * 100 : 0;
   const answeredCount = history.filter((h) => h.status === "answered").length;
   const playMode = config.playMode ?? "sandbox";
-  const roleLocked = playMode === "play";
+  const roleLocked = playMode === "play" || playMode === "try";
 
   const handlePendingAuto = async () => {
     if (!pendingQuestion) return;
@@ -394,10 +394,12 @@ function PendingSeekerCard({
         <p>
           {playMode === "play"
             ? "Waiting for the hider to answer on their device. The map and board update automatically as soon as they confirm their suggested answer."
-            : "The hider is checking their spot, or deciding whether to Veto or Randomize."}
+            : playMode === "try"
+              ? "Waiting for the hider's device to answer/confirm. The board updates automatically when they do."
+              : "The hider is checking their spot, or deciding whether to Veto or Randomize."}
         </p>
       </div>
-      {playMode !== "play" && (
+      {playMode !== "play" && playMode !== "try" && (
         <button type="button" className="btn primary wide" onClick={onSwitch}>
           <Eye size={17} /> Switch to Hider view
         </button>
@@ -408,7 +410,7 @@ function PendingSeekerCard({
           {busy ?? "Auto-answer from the hider's spot"}
         </button>
       )}
-      {!autoAnswer && canAuto && playMode !== "play" && (
+      {!autoAnswer && canAuto && playMode !== "play" && playMode !== "try" && (
         <p className="pending-tip">
           <Info size={13} /> Tip: flip on <strong>Instant answers</strong> in the header to auto-answer solo next time.
         </p>

@@ -9,7 +9,8 @@ export default function LobbyChip() {
   const pushToast = useGame((s) => s.pushToast);
   const lobby = useLobby();
   const [copied, setCopied] = useState(false);
-  if ((config?.playMode ?? "sandbox") !== "play") return null;
+  const mode = config?.playMode ?? "sandbox";
+  if (mode !== "play" && mode !== "try") return null;
 
   if (lobby.mode === "host") {
     if (lobby.status === "error") {

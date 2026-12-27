@@ -211,7 +211,7 @@ function attachConnection(conn: DataConnection, isHost: boolean): void {
         useGame.setState({
           ...msg.state,
           role: guestRole,
-          autoAnswer: false,
+          autoAnswer: msg.state.config?.playMode === "try",
           busy: null,
           pickMode: null,
           mapPreview: null,
