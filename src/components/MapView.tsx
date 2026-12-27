@@ -26,7 +26,7 @@ const SEEKER_ICON = L.divIcon({
 });
 const HIDER_ICON = L.divIcon({
   className: "leaflet-marker-clean",
-  html: `<div class="hider-pin"><span class="hider-emoji">🫣</span><span class="hider-label">HIDER</span></div>`,
+  html: `<div class="hider-pin"><span class="hider-label">HIDER</span></div>`,
   iconSize: [44, 44],
   iconAnchor: [22, 40],
 });

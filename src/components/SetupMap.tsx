@@ -36,7 +36,7 @@ const seekerIcon = L.divIcon({
 });
 const hiderIcon = L.divIcon({
   className: "setup-marker-wrap",
-  html: `<div class="hider-pin"><span class="hider-emoji">🫣</span></div>`,
+  html: `<div class="hider-pin"></div>`,
   iconSize: [40, 40],
   iconAnchor: [20, 36],
 });
