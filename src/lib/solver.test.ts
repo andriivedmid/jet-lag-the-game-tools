@@ -14,6 +14,7 @@ import {
   weatherValueLabel,
 } from "./external";
 import { computeAnswer, rewardFor, type SolverContext } from "./solver";
+import { clearGeoFeatureCaches } from "./geoFeatures";
 
 const center: LatLng = { lat: 37.7749, lng: -122.4194 };
 const bounds: Bounds = boundsFor(center, 2.5);
@@ -66,11 +67,13 @@ beforeEach(() => {
   clearAdminCaches();
   clearPoiCache();
   clearStationCache();
+  clearGeoFeatureCaches();
 });
 afterEach(() => {
   vi.restoreAllMocks();
   clearAdminCaches();
   clearPoiCache();
+  clearGeoFeatureCaches();
 });
 
 describe("radar", () => {
@@ -455,6 +458,97 @@ describe("matching & measuring with OpenStreetMap POIs", () => {
     expect(nearestAmong(feats, { lat: 0, lng: 0.1 })).toBe(0);
     expect(nearestAmong(feats, { lat: 0, lng: 0.9 })).toBe(1);
     expect(nearestPoiToPoint(feats, { lat: 0, lng: 0.9 }).index).toBe(1);
+  });
+});
+
+describe("auto-chopped map questions", () => {
+  it("station name length compares the hider's station with the seekers' nearest station", async () => {
+    const sts: TransitStation[] = [
+      { id: "1", name: "Short", lat: 37.78, lng: -122.42, kind: "rail" },
+      { id: "2", name: "Much longer name", lat: 37.76, lng: -122.43, kind: "rail" },
+    ];
+    const seeker = { lat: 37.78, lng: -122.42 };
+    const hider = { lat: 37.76, lng: -122.43 };
+    const p = pending({ category: "matching", kind: "station-name-length", at: seeker, params: {} });
+    const res = await computeAnswer(p, ctx(hider, "imperial", sts));
+    expect(res.answer).toBe("no");
+    expect(res.keep(sts[0].lat, sts[0].lng, 0)).toBe(false);
+    expect(res.keep(sts[1].lat, sts[1].lng, 1)).toBe(true);
+  });
+
+  it("transit line matching checks whether the seekers' nearest line stops at the hider", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              elements: [
+                {
+                  type: "relation",
+                  id: 1,
+                  tags: { route: "subway", name: "Metro M1: A → B" },
+                  members: [
+                    { type: "node", role: "stop", lat: 37.78, lon: -122.42 },
+                    { type: "node", role: "stop", lat: 37.78, lon: -122.4 },
+                    { type: "way", role: "", geometry: [{ lat: 37.78, lon: -122.42 }, { lat: 37.78, lon: -122.4 }] },
+                  ],
+                },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+      ),
+    );
+    const seeker = { lat: 37.78, lng: -122.418 };
+    const hider = { lat: 37.78, lng: -122.419 };
+    const p = pending({ category: "matching", kind: "transit-line", at: seeker, params: {} });
+    const res = await computeAnswer(p, ctx(hider));
+    expect(res.answer).toBe("yes");
+    expect(res.keep(hider.lat, hider.lng, 0)).toBe(true);
+    expect(res.keep(37.76, -122.44, 1)).toBe(false);
+  });
+
+  it("landmass matching compares which OSM island (or the mainland) each point is on", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              elements: [
+                {
+                  type: "relation",
+                  id: 5,
+                  tags: { place: "island", name: "Island X" },
+                  members: [
+                    {
+                      type: "way",
+                      role: "outer",
+                      geometry: [
+                        { lat: 37.779, lon: -122.421 },
+                        { lat: 37.779, lon: -122.419 },
+                        { lat: 37.781, lon: -122.419 },
+                        { lat: 37.781, lon: -122.421 },
+                        { lat: 37.779, lon: -122.421 },
+                      ],
+                    },
+                  ],
+                },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+      ),
+    );
+    const seeker = { lat: center.lat, lng: center.lng };
+    const hider = { lat: 37.78, lng: -122.42 }; // on Island X
+    const p = pending({ category: "matching", kind: "landmass", at: seeker, params: {} });
+    const res = await computeAnswer(p, ctx(hider));
+    expect(res.answer).toBe("no");
+    // Seekers are on the mainland; a No keeps the other landmass (Island X) and eliminates the mainland.
+    expect(res.keep(seeker.lat, seeker.lng, 0)).toBe(false);
+    expect(res.keep(hider.lat, hider.lng, 1)).toBe(true);
   });
 });
 

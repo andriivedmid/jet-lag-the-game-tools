@@ -48,13 +48,13 @@ export function buildPending(
     params.distanceM = dist.meters;
     params.distanceLabel = dist.label;
   }
-  if (def.kind === "tentacle" && dist) {
+  if ((def.kind === "tentacle" || def.kind === "metro-tentacle") && dist) {
     params.radiusM = dist.meters;
     params.radiusLabel = dist.label;
   }
   if (def.poi) params.poiKey = def.poi;
   if (def.kind === "coord-match") params.axis = def.axis;
-  if (def.kind === "admin-match") params.adminRank = def.adminRank ?? 0;
+  if (def.kind === "admin-match" || def.kind === "admin-border") params.adminRank = def.adminRank ?? 0;
   if (def.weather) params.weatherKey = def.weather;
   if (def.kind === "photo") {
     params.photoKey = def.photoKey;

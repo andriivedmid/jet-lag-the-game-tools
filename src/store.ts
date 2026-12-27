@@ -565,9 +565,19 @@ export const useGame = create<GameStore>()(
               ? "Reading the weather across the board…"
               : pq.kind === "admin-match"
                 ? "Looking up administrative boundaries…"
-                : pq.kind.startsWith("poi") || pq.kind === "tentacle"
+                : pq.kind.startsWith("poi") ||
+                    pq.kind === "tentacle" ||
+                    pq.kind === "transit-line" ||
+                    pq.kind === "landmass" ||
+                    pq.kind === "water-match" ||
+                    pq.kind === "water-measure" ||
+                    pq.kind === "metro-tentacle"
                   ? "Checking the map data…"
-                  : "Checking the hider's spot…",
+                  : pq.kind === "elevation-measure"
+                    ? "Looking up elevations…"
+                    : pq.kind === "admin-border"
+                      ? "Checking administrative borders…"
+                      : "Checking the hider's spot…",
         });
         try {
           const computed: AnswerComputation = await computeAnswer(

@@ -114,7 +114,18 @@ function promptFor(def: QuestionDef, units: Units, customLabel?: string): string
             : `Is your nearest ${def.label.toLowerCase()} the same as mine?`;
     case "poi-measure":
     case "field-measure":
+    case "water-measure":
+    case "elevation-measure":
+    case "admin-border":
       return `Compared to me, are you closer to or further from ${def.label.startsWith("A ") || def.label.startsWith("An ") || def.label.startsWith("Sea ") ? def.label.toLowerCase() : poi ? poi.article : def.label.toLowerCase()}?`;
+    case "station-name-length":
+      return "Is your station's name the same length as my nearest station's name?";
+    case "transit-line":
+      return "Does my nearest transit line stop at your station?";
+    case "landmass":
+      return "Are you on the same landmass as me?";
+    case "water-match":
+      return "Is your nearest major body of water the same as mine?";
     case "coord-match":
       return def.axis === "lat" ? "Is your degree of latitude the same as mine?" : "Is your degree of longitude the same as mine?";
     case "admin-match": {
@@ -127,6 +138,7 @@ function promptFor(def: QuestionDef, units: Units, customLabel?: string): string
     case "thermometer":
       return `After traveling ${dist}, am I hotter or colder?`;
     case "tentacle":
+    case "metro-tentacle":
       return poi
         ? `Within ${dist} of me, which ${poi.plural} are you nearest to? (You must also be within ${dist}.)`
         : `Within ${dist} of me, which metro lines are you nearest to? (You must also be within ${dist}.)`;
@@ -195,6 +207,17 @@ function standardMatching(): QuestionDef[] {
     for (const [label, poi, icon] of items) {
       n++;
       const isAdmin = group === "Administrative divisions";
+      const kind: QuestionDef["kind"] = poi
+        ? "poi-match"
+        : isAdmin
+          ? "admin-match"
+          : label === "Transit line"
+            ? "transit-line"
+            : label === "Station name length"
+              ? "station-name-length"
+              : label === "Landmass"
+                ? "landmass"
+                : "field-match";
       out.push({
         id: `sm-${n}`,
         mode: "standard",
@@ -202,7 +225,7 @@ function standardMatching(): QuestionDef[] {
         group,
         label,
         icon,
-        kind: poi ? "poi-match" : isAdmin ? "admin-match" : "field-match",
+        kind,
         poi: poi ?? undefined,
         adminRank: isAdmin ? Number(label[0]) : undefined,
       });
@@ -268,6 +291,18 @@ function standardMeasuring(): QuestionDef[] {
   for (const [group, items] of STD_MEASURE_GROUPS) {
     for (const [label, poi, icon] of items) {
       n++;
+      const kind: QuestionDef["kind"] =
+        poi
+          ? "poi-measure"
+          : label === "A body of water"
+            ? "water-measure"
+            : label === "Sea level"
+              ? "elevation-measure"
+              : label === "A 1st admin. division border"
+                ? "admin-border"
+                : label === "A 2nd admin. division border"
+                  ? "admin-border"
+                  : "field-measure";
       out.push({
         id: `smeas-${n}`,
         mode: "standard",
@@ -275,8 +310,9 @@ function standardMeasuring(): QuestionDef[] {
         group,
         label,
         icon,
-        kind: poi ? "poi-measure" : "field-measure",
+        kind,
         poi: poi ?? undefined,
+        adminRank: kind === "admin-border" ? (label.startsWith("A 1st") ? 1 : 2) : undefined,
       });
     }
   }
@@ -356,7 +392,7 @@ function standardTentacles(): QuestionDef[] {
     group,
     label,
     icon,
-    kind: "tentacle" as const,
+    kind: poi ? ("tentacle" as const) : ("metro-tentacle" as const),
     poi,
     distId: (radius === "near" ? TENTACLE_RADIUS_NEAR : TENTACLE_RADIUS_FAR).id,
     sizes,
@@ -534,6 +570,20 @@ function expertMatching(): QuestionDef[] {
       n++;
       const isAdmin = type === "admin";
       const isCountry = type === "country";
+      const kind: QuestionDef["kind"] =
+        type === "coord-lat" || type === "coord-lng"
+          ? "coord-match"
+          : isAdmin || isCountry
+            ? "admin-match"
+            : poi
+              ? "poi-match"
+              : label === "Landmass"
+                ? "landmass"
+                : label === "Major body of water"
+                  ? "water-match"
+                  : label === "Transit line"
+                    ? "transit-line"
+                    : "field-match";
       out.push({
         id: `em-${n}`,
         mode: "expert",
@@ -541,14 +591,7 @@ function expertMatching(): QuestionDef[] {
         group,
         label,
         icon,
-        kind:
-          type === "coord-lat" || type === "coord-lng"
-            ? "coord-match"
-            : isAdmin || isCountry
-              ? "admin-match"
-              : poi
-                ? "poi-match"
-                : "field-match",
+        kind,
         poi: poi ?? undefined,
         axis: type === "coord-lat" ? "lat" : type === "coord-lng" ? "lng" : undefined,
         adminRank: isAdmin ? Number(label[0]) : isCountry ? 0 : undefined,
@@ -643,6 +686,14 @@ export function isAutoComputableKind(kind: QuestionDef["kind"], hasPoi: boolean)
     case "coord-match":
     case "admin-match":
     case "weather":
+    case "station-name-length":
+    case "transit-line":
+    case "landmass":
+    case "water-match":
+    case "water-measure":
+    case "elevation-measure":
+    case "admin-border":
+    case "metro-tentacle":
       return true;
     case "poi-match":
     case "poi-measure":

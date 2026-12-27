@@ -26,6 +26,17 @@ import {
   weatherValueLabel,
 } from "./external";
 import { pointInBoundary } from "./boundary";
+import {
+  distanceToPathsMeters,
+  fetchElevations,
+  fetchLandmasses,
+  fetchTransitLines,
+  fetchWaterBodies,
+  landmassAt,
+  nearestTransitLine,
+  nearestWaterBody,
+  transitLineStopsAt,
+} from "./geoFeatures";
 import { formatDistanceMeters, haversineMeters } from "./geo";
 
 export interface SolverContext {
@@ -87,6 +98,9 @@ function positiveNegativeLabels(kind: QuestionKind): { positive: string; negativ
     case "thermometer":
       return { positive: "Hotter", negative: "Colder" };
     case "poi-measure":
+    case "water-measure":
+    case "elevation-measure":
+    case "admin-border":
     case "field-measure":
       return { positive: "Closer", negative: "Further" };
     default:
@@ -158,6 +172,23 @@ function nullComput(poiKey: keyof typeof POI_META, keep: (lat: number, lng: numb
 }
 
 const keepAll = () => true;
+
+function nullArea(detail: string): AnswerComputation {
+  return { answer: "null", label: "Null", detail, negative: false, keep: keepAll };
+}
+
+function nearestStationByCoord<T extends { lat: number; lng: number }>(stations: T[], p: LatLng): T | null {
+  let best: T | null = null;
+  let bestD = Infinity;
+  for (const s of stations) {
+    const d = haversineMeters(s, p);
+    if (d < bestD) {
+      bestD = d;
+      best = s;
+    }
+  }
+  return best;
+}
 
 function ordinal(n: number): string {
   return n === 1 ? "1st" : n === 2 ? "2nd" : n === 3 ? "3rd" : `${n}th`;
@@ -355,6 +386,210 @@ export async function computeAnswer(
         return same ? key === seekerKey : key !== seekerKey;
       },
       areaKeep,
+    };
+  }
+
+  // ----- Station name length ------------------------------------------------
+  if (pending.kind === "station-name-length") {
+    if (!stations.length) return nullArea("No transit stations are loaded for this board.");
+    const seekerStation = nearestStationByCoord(stations, at);
+    const hiderStation = nearestStationByCoord(stations, hider);
+    if (!seekerStation || !hiderStation) return nullArea("No transit stations are loaded for this board.");
+    const targetLen = seekerStation.name.length;
+    const same = hiderStation.name.length === targetLen;
+    const keep = (lat: number, lng: number, index: number) => {
+      const len =
+        index >= 0 && index < stations.length ? stations[index].name.length : nearestStationByCoord(stations, { lat, lng })?.name.length ?? -1;
+      return (len === targetLen) === same;
+    };
+    return {
+      answer: same ? "yes" : "no",
+      label: same ? "Yes" : "No",
+      detail: `Station name length: seekers' nearest ${seekerStation.name} is ${targetLen} characters; hider's ${hiderStation.name} is ${hiderStation.name.length}.`,
+      negative: !same,
+      keep,
+    };
+  }
+
+  // ----- Transit line -------------------------------------------------------
+  if (pending.kind === "transit-line") {
+    const lines = await fetchTransitLines(bounds);
+    if (!lines.length) return nullArea("No transit line data was found near this board.");
+    const near = nearestTransitLine(lines, at);
+    if (near.index < 0) return nullArea("No transit line data was found near this board.");
+    const line = lines[near.index];
+    const stops = transitLineStopsAt(line, hider);
+    const keep = (lat: number, lng: number) => transitLineStopsAt(line, { lat, lng }) === stops;
+    return {
+      answer: stops ? "yes" : "no",
+      label: stops ? "Yes" : "No",
+      detail: `Nearest transit line to the seekers: ${line.name}. It ${stops ? "stops" : "does not stop"} at the hider's station.`,
+      negative: !stops,
+      keep,
+      areaKeep: keep,
+    };
+  }
+
+  // ----- Landmass -----------------------------------------------------------
+  if (pending.kind === "landmass") {
+    const landmasses = await fetchLandmasses(bounds);
+    const hiderLm = landmassAt(landmasses, hider);
+    const seekerLm = landmassAt(landmasses, at);
+    const seekerId = seekerLm?.id ?? "mainland";
+    const same = (hiderLm?.id ?? "mainland") === seekerId;
+    const keep = (lat: number, lng: number) => ((landmassAt(landmasses, { lat, lng })?.id ?? "mainland") === seekerId) === same;
+    const hiderName = hiderLm?.name ?? "the mainland";
+    const seekerName = seekerLm?.name ?? "the mainland";
+    return {
+      answer: same ? "yes" : "no",
+      label: same ? "Yes" : "No",
+      detail: same ? `Both on ${hiderName}.` : `Hider: ${hiderName} · Seekers: ${seekerName}.`,
+      negative: !same,
+      keep,
+      areaKeep: keep,
+    };
+  }
+
+  // ----- Major body of water (matching) --------------------------------------
+  if (pending.kind === "water-match") {
+    const waters = await fetchWaterBodies(bounds, true);
+    if (!waters.length) return nullArea("No named major bodies of water were found near this board — that's a null answer.");
+    const nearS = nearestWaterBody(waters, at);
+    const nearH = nearestWaterBody(waters, hider);
+    const same = nearS.index === nearH.index;
+    const fS = waters[nearS.index];
+    const fH = waters[nearH.index];
+    const keep = (lat: number, lng: number) => (nearestWaterBody(waters, { lat, lng }).index === nearS.index) === same;
+    return {
+      answer: same ? "yes" : "no",
+      label: same ? "Yes" : "No",
+      detail: same
+        ? `Both are nearest to ${fS.name} (${formatDistanceMeters(nearH.distanceM, units)} from the hider).`
+        : `Seekers: ${fS.name} (${formatDistanceMeters(nearS.distanceM, units)}) · Hider: ${fH.name} (${formatDistanceMeters(nearH.distanceM, units)}).`,
+      negative: !same,
+      keep,
+    };
+  }
+
+  // ----- Body of water (measuring) -------------------------------------------
+  if (pending.kind === "water-measure") {
+    const waters = await fetchWaterBodies(bounds, false);
+    if (!waters.length) return nullArea("No named bodies of water were found near this board — that's a null answer.");
+    const dS = nearestWaterBody(waters, at).distanceM;
+    const dH = nearestWaterBody(waters, hider).distanceM;
+    const closer = dH <= dS + 0.5;
+    const keep = (lat: number, lng: number) => {
+      const d = nearestWaterBody(waters, { lat, lng }).distanceM;
+      return closer ? d <= dS + 1 : d > dS + 1;
+    };
+    return {
+      answer: closer ? "closer" : "further",
+      label: closer ? "Closer" : "Further",
+      detail: `Nearest named body of water: seekers ${formatDistanceMeters(dS, units)}, hider ${formatDistanceMeters(dH, units)}.`,
+      negative: !closer,
+      keep,
+    };
+  }
+
+  // ----- Sea level (measuring) -----------------------------------------------
+  if (pending.kind === "elevation-measure") {
+    const stationPoints = stations.map((s) => ({ lat: s.lat, lng: s.lng }));
+    const elevations = await fetchElevations([...stationPoints, hider, at]);
+    const seekerElev = elevations[elevations.length - 1];
+    const hiderElev = elevations[elevations.length - 2];
+    const closer = Math.abs(hiderElev) <= Math.abs(seekerElev) + 0.5;
+    const keep = (_lat: number, _lng: number, index: number) => {
+      if (index < 0 || index >= stations.length) return true;
+      const elev = elevations[index];
+      return Number.isFinite(elev) && (closer ? Math.abs(elev) <= Math.abs(seekerElev) + 1 : Math.abs(elev) > Math.abs(seekerElev) + 1);
+    };
+    return {
+      answer: closer ? "closer" : "further",
+      label: closer ? "Closer" : "Further",
+      detail: `Elevation above sea level: seekers ${Math.round(seekerElev)} m, hider ${Math.round(hiderElev)} m.`,
+      negative: !closer,
+      keep,
+    };
+  }
+
+  // ----- Admin division border (measuring) ------------------------------------
+  if (pending.kind === "admin-border") {
+    const rank = p.adminRank ?? 1;
+    const [stationAdmins, seekerAdmins] = await Promise.all([fetchStationAdmins(stations, bounds), fetchPointAdmins(at)]);
+    const areaMap = new Map<string, AdminArea>();
+    const addArea = (hierarchy: AdminArea[] | null) => {
+      const area = hierarchy ? adminDivisionFor(hierarchy, rank) : null;
+      if (area) areaMap.set(adminAreaKey(area), area);
+    };
+    stationAdmins.forEach(addArea);
+    addArea(seekerAdmins);
+    const areas = [...areaMap.values()];
+    if (!areas.length) return nullArea(`No ${ordinal(rank)} admin division boundaries are mapped near this board.`);
+    const center = { lat: (bounds.south + bounds.north) / 2, lng: (bounds.west + bounds.east) / 2 };
+    const geoms = await fetchAdminGeometries(areas, center);
+    const paths: LatLng[][] = [];
+    for (const area of areas) {
+      for (const ring of geoms[area.id] ?? []) {
+        paths.push(ring.outer);
+        for (const hole of ring.holes) paths.push(hole);
+      }
+    }
+    if (!paths.length) return nullArea(`No ${ordinal(rank)} admin division boundaries are mapped near this board.`);
+    const dS = distanceToPathsMeters(at, paths);
+    const dH = distanceToPathsMeters(hider, paths);
+    if (!Number.isFinite(dS) || !Number.isFinite(dH)) return nullArea(`No ${ordinal(rank)} admin division boundaries are mapped near this board.`);
+    const closer = dH <= dS + 0.5;
+    const keep = (lat: number, lng: number) => {
+      const d = distanceToPathsMeters({ lat, lng }, paths);
+      return closer ? d <= dS + 1 : d > dS + 1;
+    };
+    return {
+      answer: closer ? "closer" : "further",
+      label: closer ? "Closer" : "Further",
+      detail: `Nearest ${ordinal(rank)} admin division border: seekers ${formatDistanceMeters(dS, units)}, hider ${formatDistanceMeters(dH, units)}.`,
+      negative: !closer,
+      keep,
+    };
+  }
+
+  // ----- Metro lines (tentacle) ------------------------------------------------
+  if (pending.kind === "metro-tentacle") {
+    const R = p.radiusM ?? 0;
+    const dHS = haversineMeters(hider, at);
+    if (dHS > R + 0.01) {
+      const keep = (lat: number, lng: number) => haversineMeters({ lat, lng }, at) > R + 0.01;
+      return {
+        answer: "outside",
+        label: "Not within reach",
+        detail: `Hider is ${formatDistanceMeters(dHS, units)} from the seekers — outside the ${p.radiusLabel} reach of metro lines.`,
+        negative: false,
+        keep,
+        areaKeep: keep,
+      };
+    }
+    const allLines = await fetchTransitLines(bounds);
+    const metro = allLines.filter((l) => l.kind === "subway");
+    const candidates = metro.filter((l) => distanceToPathsMeters(at, l.paths, l.points) <= R + 0.01);
+    if (!candidates.length) {
+      return {
+        answer: "null",
+        label: "Null",
+        detail: `Hider is within reach, but there are no metro lines within ${p.radiusLabel} of the seekers — null answer.`,
+        negative: false,
+        keep: (lat, lng) => haversineMeters({ lat, lng }, at) <= R + 0.01,
+      };
+    }
+    const targetIdx = nearestTransitLine(candidates, hider).index;
+    const target = candidates[targetIdx];
+    const dHT = distanceToPathsMeters(hider, target.paths, target.points);
+    const keep = (lat: number, lng: number) =>
+      haversineMeters({ lat, lng }, at) <= R + 0.01 && nearestTransitLine(candidates, { lat, lng }).index === targetIdx;
+    return {
+      answer: "named",
+      label: target.name,
+      detail: `Hider is within ${p.radiusLabel} of the seekers and nearest to ${target.name} (${formatDistanceMeters(dHT, units)}). ${candidates.length} metro line${candidates.length === 1 ? "" : "s"} within reach.`,
+      negative: false,
+      keep,
     };
   }
 

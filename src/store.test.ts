@@ -429,7 +429,7 @@ describe("photo, field and manual answers", () => {
 
   it("field matching: a No in Expert pays 4/2, doesn't chop, and records the field check", async () => {
     start({ mode: "expert" }, true);
-    const field = def("expert", "small", "matching", "Landmass");
+    const field = def("expert", "small", "matching", "Terrestrial ecoregion");
     expect(field.kind).toBe("field-match");
     await askAndAnswer(field, "no");
     const s = useGame.getState();
