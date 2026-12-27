@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { TransitStation } from "../types";
-import { buildOrganicGeometry, chaikin, extractContours } from "./organic";
+import { buildCutGeometry, buildOrganicGeometry, chaikin, extractContours } from "./organic";
 
 function fillRect(n: number, x0: number, y0: number, x1: number, y1: number): Uint8Array {
   const a = new Uint8Array(n * n);
@@ -85,6 +85,18 @@ describe("zones geometry", () => {
     const none = buildOrganicGeometry({ stations, alive: [false, false, false], center, radiusKm: 2.5, zoneRadiusM: 400 });
     expect(none.coverage).toBe(0);
     expect(none.rings).toHaveLength(0);
+  });
+
+  it("cuts dead zones but leaves still-open station zones out of the cut area", () => {
+    const near: TransitStation[] = [
+      { id: "a", name: "A", lat: 37.78, lng: -122.42, kind: "rail" },
+      { id: "b", name: "B", lat: 37.781, lng: -122.42, kind: "bus" }, // ~111 m away, overlapping zone
+    ];
+    const deadOnly = buildOrganicGeometry({ stations: near, alive: [false, true], center, radiusKm: 2.5, zoneRadiusM: 400 });
+    const cut = buildCutGeometry({ stations: near, alive: [true, false], center, radiusKm: 2.5, zoneRadiusM: 400 });
+    expect(cut.coverage).toBeGreaterThan(0);
+    expect(cut.coverage).toBeLessThan(deadOnly.coverage); // overlap with the alive station's zone is not cut
+    expect(cut.rings.length).toBeGreaterThan(0);
   });
 
   it("reports full coverage when large zones blanket the whole circle", () => {

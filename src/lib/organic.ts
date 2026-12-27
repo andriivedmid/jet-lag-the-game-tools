@@ -12,6 +12,8 @@ export interface OrganicRenderResult {
   rings: Ring[];
   /** Eliminated stations' zone union rings, in normalized grid coordinates (0..grid). */
   deadRings: Ring[];
+  /** Actual cut-away area: dead zones minus any area still covered by an alive zone. */
+  cutRings: Ring[];
   /** Grid size used for the rings; maps x/y to [0..grid] across the overlay bounds. */
   grid: number;
 }
@@ -189,6 +191,16 @@ const KM_PER_DEG = 111.195;
 
 /** Sample the union of alive station hiding zones (clipped to the circular or polygonal board). */
 export function buildOrganicGeometry(opts: OrganicOptions): OrganicGeometry {
+  return buildGeometryForZones(opts, opts.alive);
+}
+
+/** The area actually cut away: eliminated stations' zones minus any zone still open around an alive station. */
+export function buildCutGeometry(opts: OrganicOptions): OrganicGeometry {
+  const dead = opts.stations.map((_s, i) => !opts.alive[i]);
+  return buildGeometryForZones(opts, dead, opts.alive);
+}
+
+function buildGeometryForZones(opts: OrganicOptions, include: ArrayLike<boolean | number>, subtract?: ArrayLike<boolean | number>): OrganicGeometry {
   const boundary = opts.boundary?.length ? opts.boundary : undefined;
   const bounds = opts.bounds ?? (boundary ? padBounds(boundaryBounds(boundary), 0.03) : boundsFor(opts.center, opts.radiusKm ?? 2.5));
   const widthKm = Math.max(0.05, (bounds.east - bounds.west) * KM_PER_DEG * Math.cos((opts.center.lat * Math.PI) / 180));
@@ -233,7 +245,7 @@ export function buildOrganicGeometry(opts: OrganicOptions): OrganicGeometry {
   // This keeps geometry fast on bus-stop-heavy boards (thousands of stations).
   let covered = 0;
   for (let i = 0; i < opts.stations.length; i++) {
-    if (!opts.alive[i]) continue;
+    if (!include[i]) continue;
     const s = opts.stations[i];
     const zx = toX(s.lng);
     const zy = toY(s.lat);
@@ -256,6 +268,33 @@ export function buildOrganicGeometry(opts: OrganicOptions): OrganicGeometry {
       }
     }
   }
+  if (subtract) {
+    // Remove any cell still covered by a subtracted zone (e.g. alive zones in the cut area).
+    for (let i = 0; i < opts.stations.length; i++) {
+      if (!subtract[i]) continue;
+      const s = opts.stations[i];
+      const zx = toX(s.lng);
+      const zy = toY(s.lat);
+      const x0 = Math.max(0, Math.floor(zx - rx));
+      const x1 = Math.min(U - 1, Math.ceil(zx + rx));
+      const y0 = Math.max(0, Math.floor(zy - ry));
+      const y1 = Math.min(U - 1, Math.ceil(zy + ry));
+      for (let py = y0; py <= y1; py++) {
+        const dy = (py + 0.5 - zy) / ry;
+        const dy2 = dy * dy;
+        if (dy2 > 1) continue;
+        for (let px = x0; px <= x1; px++) {
+          const idx = py * U + px;
+          if (!inside[idx]) continue;
+          const dx = (px + 0.5 - zx) / rx;
+          if (dx * dx + dy2 <= 1) {
+            inside[idx] = 0;
+            covered--;
+          }
+        }
+      }
+    }
+  }
   const coverage = insideBoard > 0 ? covered / insideBoard : 0;
   const rings = extractContours(inside, U).map((r) => chaikin(r, 2));
   return { rings, coverage, grid: U, bounds, widthKm, heightKm, hasBoundary: !!boundary };
@@ -273,8 +312,9 @@ export function renderOrganicBoard(opts: OrganicOptions): OrganicRenderResult {
   const fullCoverage = coverage >= 0.992;
   const deadAlive = opts.stations.map((_s, i) => !opts.alive[i]);
   const deadRings = deadAlive.some(Boolean) ? buildOrganicGeometry({ ...opts, alive: deadAlive }).rings : [];
+  const cutRings = opts.noCanvas ? buildCutGeometry(opts).rings : [];
   if (opts.noCanvas) {
-    return { dataUrl: "", coveragePct: coverage * 100, fullCoverage, rings, deadRings, grid: U };
+    return { dataUrl: "", coveragePct: coverage * 100, fullCoverage, rings, deadRings, cutRings, grid: U };
   }
   const Pw = 1280;
   const Ph = Math.max(360, Math.min(1600, Math.round((Pw * heightKm) / widthKm)));
@@ -282,7 +322,7 @@ export function renderOrganicBoard(opts: OrganicOptions): OrganicRenderResult {
   canvas.width = Pw;
   canvas.height = Ph;
   const ctx = canvas.getContext("2d");
-  if (!ctx) return { dataUrl: "", coveragePct: coverage * 100, fullCoverage, rings, deadRings, grid: U };
+  if (!ctx) return { dataUrl: "", coveragePct: coverage * 100, fullCoverage, rings, deadRings, cutRings, grid: U };
   const sx = Pw / U;
   const sy = Ph / U;
 
@@ -396,7 +436,7 @@ export function renderOrganicBoard(opts: OrganicOptions): OrganicRenderResult {
     ctx.lineWidth = 4.5;
     ctx.lineJoin = "round";
     ctx.stroke(boardPath);
-    return { dataUrl: canvas.toDataURL("image/png"), coveragePct: coverage * 100, fullCoverage, rings, deadRings, grid: U };
+    return { dataUrl: canvas.toDataURL("image/png"), coveragePct: coverage * 100, fullCoverage, rings, deadRings, cutRings, grid: U };
   }
 
   if (fullCoverage) {
@@ -461,7 +501,7 @@ export function renderOrganicBoard(opts: OrganicOptions): OrganicRenderResult {
     ctx.stroke();
   }
 
-  return { dataUrl: canvas.toDataURL("image/png"), coveragePct: coverage * 100, fullCoverage, rings, deadRings, grid: U };
+  return { dataUrl: canvas.toDataURL("image/png"), coveragePct: coverage * 100, fullCoverage, rings, deadRings, cutRings, grid: U };
 }
 
 export function aliveFromMask(maskBase64: string): Uint8Array {

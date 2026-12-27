@@ -573,7 +573,7 @@ export default function SetupScreen() {
             </h1>
             <p className="hero-sub">
               A real-time Hide + Seek game board built around real transit stations. Ask from where you are, the app works out the truthful answer from the
-              hider&apos;s station, eliminates every impossible station, redraws the remaining hiding zones organically, and deals the hider&apos;s cards.
+              hider&apos;s station, cuts away every impossible hiding zone, redraws the remaining area organically, and deals the hider&apos;s cards.
             </p>
           </div>
 
@@ -1004,7 +1004,7 @@ export default function SetupScreen() {
               <span className="switch-ui" aria-hidden="true" />
               <span>
                 <strong>Instant answers</strong>
-                <em>Best for solo play: questions auto-answer from the hider&apos;s station, chop the stations and deal cards straight away. Turn off for pass-and-play with Veto / Randomize.</em>
+                <em>Best for solo play: questions auto-answer from the hider&apos;s station, cut the playable area and deal cards straight away. Turn off for pass-and-play with Veto / Randomize.</em>
               </span>
             </label>
           </section>
@@ -1047,8 +1047,8 @@ export default function SetupScreen() {
               </div>
               <div className="how-card">
                 <span className="how-ico lime">✂️</span>
-                <strong>2 · The stations chop away</strong>
-                <p>The app checks the hider&apos;s true station, gives the honest answer and removes every transit station that can&apos;t match it. Remaining hiding zones are redrawn organically.</p>
+                <strong>2 · The area cuts away</strong>
+                <p>The app checks the hider&apos;s true station, gives the honest answer and cuts away every station zone that can&apos;t match it. The remaining playable area is redrawn organically.</p>
               </div>
               <div className="how-card">
                 <span className="how-ico sky">🃏</span>

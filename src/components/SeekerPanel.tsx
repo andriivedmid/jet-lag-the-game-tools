@@ -105,7 +105,7 @@ export default function SeekerPanel() {
       <div className="panel-scroll">
         <div className="seeker-summary">
           <div className="summary-cell">
-            <span>Stations left</span>
+            <span>Zones left</span>
             <strong>{remainingPct < 10 ? remainingPct.toFixed(1) : Math.round(remainingPct)}%</strong>
           </div>
           <div className="summary-cell">
@@ -399,7 +399,7 @@ function HistoryLog({ history }: { history: QuestionRecord[] }) {
                   <span className="mono">{formatClockShort(h.atSec)}</span>
                   {h.status === "answered" && typeof h.eliminated === "number" && (
                     <span>
-                      {h.eliminated > 0 ? `−${h.eliminated} station${h.eliminated === 1 ? "" : "s"}` : "no stations cut"}
+                      {h.eliminated > 0 ? `cut ${h.eliminated} station zone${h.eliminated === 1 ? "" : "s"}` : "no zones cut"}
                     </span>
                   )}
                   {h.reward && (

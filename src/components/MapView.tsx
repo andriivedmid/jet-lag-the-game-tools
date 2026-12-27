@@ -244,11 +244,29 @@ export default function MapView() {
     const group = zoneGroupRef.current;
     if (!group) return;
     group.clearLayers();
-    if (!showStationAreas) return;
     const { south, west, north, east } = board.bounds;
     const U = overlay.grid;
     const toLatLngs = (rings: Ring[]) =>
       rings.map((ring) => ring.map(([x, y]) => [north - (y / U) * (north - south), west + (x / U) * (east - west)] as [number, number]));
+    if (!showStationAreas) {
+      // Seeker view: show only the area that has been cut away, as a soft hatched cut.
+      // Surviving station zones stay unhighlighted until endgame.
+      if (overlay.cutRings.length) {
+        L.polygon(toLatLngs(overlay.cutRings), {
+          pane: "zonePane",
+          interactive: false,
+          className: "zone-cut",
+          color: "#121826",
+          weight: 1.8,
+          opacity: 0.65,
+          dashArray: "5 5",
+          fillColor: "#121826",
+          fillOpacity: 0.24,
+          fillRule: "evenodd",
+        }).addTo(group);
+      }
+      return;
+    }
     // Boundary boards keep the board lightly tinted and mark eliminated stations' zones dark.
     // Circular boards use the dark circle fill underneath instead, so only alive zones draw here.
     if (hasBoundary && overlay.deadRings.length) {
@@ -275,7 +293,7 @@ export default function MapView() {
         fillRule: "evenodd",
       }).addTo(group);
     }
-  }, [overlay.rings, overlay.deadRings, overlay.grid, showStationAreas, hasBoundary, board.bounds]);
+  }, [overlay.rings, overlay.deadRings, overlay.cutRings, overlay.grid, showStationAreas, hasBoundary, board.bounds]);
 
   // Hider mode frames the hideout's hiding zone as the default view. The user can
   // still pan/zoom freely; we only refit when entering hider mode or changing hideout.
@@ -330,14 +348,26 @@ export default function MapView() {
     }
   }, [seeker.lat, seeker.lng]);
 
-  // Station dots for every station still possible
+  // Station dots stay on the map; cut station zones appear dimmed instead of the station vanishing.
   useEffect(() => {
     const group = stationGroupRef.current;
     if (!group) return;
     group.clearLayers();
     const mask = decodeMask(board.mask);
     board.stations.forEach((st, i) => {
-      if (mask[i] !== 1) return;
+      if (mask[i] !== 1) {
+        L.circleMarker([st.lat, st.lng], {
+          pane: "stationPane",
+          radius: 3,
+          color: "#121826",
+          weight: 1,
+          opacity: 0.4,
+          fillColor: "#fffdf8",
+          fillOpacity: 0.45,
+          interactive: false,
+        }).addTo(group);
+        return;
+      }
       const marker = L.circleMarker([st.lat, st.lng], {
         pane: "stationPane",
         radius: 4.3,
@@ -481,13 +511,13 @@ export default function MapView() {
       {/* Board stats card */}
       <div className="map-stats glass">
         <div className="map-stats-top">
-          <span className="map-stats-kicker">Stations still possible</span>
+          <span className="map-stats-kicker">Open station zones</span>
           <span className={`mini-badge ${config.mode}`}>{modeMeta[config.mode]}</span>
         </div>
         <div className="map-stats-main">
           <strong>{remainingPct.toFixed(remainingPct < 10 ? 1 : 0)}%</strong>
           <span>
-            {board.remaining} of {board.total} transit station{board.total === 1 ? "" : "s"}
+            {board.remaining} of {board.total} station zone{board.total === 1 ? "" : "s"} still open
           </span>
         </div>
         <div className="map-progress">
@@ -521,7 +551,7 @@ export default function MapView() {
 
       {/* Legend */}
       <div className="map-legend glass">
-        {showStationAreas && (
+        {showStationAreas ? (
           <>
             <span>
               <i className="legend-blob alive" /> Possible zones
@@ -530,6 +560,10 @@ export default function MapView() {
               <i className="legend-blob chopped" /> Chopped
             </span>
           </>
+        ) : (
+          <span>
+            <i className="legend-blob chopped" /> Cut area
+          </span>
         )}
         <span>
           <i className="legend-dot station" /> Station
