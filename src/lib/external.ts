@@ -641,15 +641,17 @@ export function nearestAmong(features: PoiFeature[], p: LatLng): number {
  * the admin-hierarchy query runs `is_in` per selected element, and including every
  * tram stop there makes the batch query time out on large cities.
  */
-function stationSelector(bbox: string, opts: { tramStops?: boolean } = {}): string {
+function stationSelector(bbox: string, opts: { tramStops?: boolean; busStops?: boolean } = {}): string {
   const parts = [
     `nwr["railway"~"^(station|halt)$"](${bbox});`,
     `nwr["station"~"^(subway|light_rail|tram|train|monorail|ferry)$"](${bbox});`,
     `nwr["amenity"~"^(bus_station|ferry_terminal)$"](${bbox});`,
-    `nwr["highway"="bus_stop"](${bbox});`,
-    `nwr["public_transport"~"^(platform|stop_position)$"]["bus"="yes"](${bbox});`,
-    `nwr["public_transport"="station"](${bbox});`,
   ];
+  if (opts.busStops) {
+    parts.push(`nwr["highway"="bus_stop"](${bbox});`);
+    parts.push(`nwr["public_transport"~"^(platform|stop_position)$"]["bus"="yes"](${bbox});`);
+  }
+  parts.push(`nwr["public_transport"="station"](${bbox});`);
   if (opts.tramStops) parts.push(`nwr["railway"="tram_stop"](${bbox});`);
   return parts.join("");
 }
@@ -805,15 +807,21 @@ export function normalizeStations(
     merged.push(cand);
     putInBucket(merged.length - 1);
   }
-  let stations = merged
+  const byDistance = (a: TransitStation, b: TransitStation) =>
+    haversineMeters(center, a) - haversineMeters(center, b) || a.name.localeCompare(b.name);
+  const all = merged
     .filter((s) => (inside ? inside(s) : haversineMeters(center, s) <= radiusKm * 1000 + 1))
     .map(({ priority: _p, named: _n, ...s }) => s)
-    .sort((a, b) => haversineMeters(center, a) - haversineMeters(center, b) || a.name.localeCompare(b.name));
-  let truncated = queryTruncated;
-  if (stations.length > MAX_BOARD_STATIONS) {
-    stations = stations.slice(0, MAX_BOARD_STATIONS);
-    truncated = true;
-  }
+    .sort(byDistance);
+  // Never let a dense layer of bus stops crowd out rail/metro/tram/ferry stations. Non-bus
+  // stations always come first (NYC has thousands of bus stops but only a few hundred subway
+  // and rail stations); bus stops fill any remaining slots up to the board cap, nearest first.
+  const core = all.filter((s) => s.kind !== "bus");
+  const bus = all.filter((s) => s.kind === "bus");
+  const keptCore = core.slice(0, MAX_BOARD_STATIONS);
+  const keptBus = bus.slice(0, Math.max(0, MAX_BOARD_STATIONS - keptCore.length));
+  const stations = [...keptCore, ...keptBus].sort(byDistance);
+  const truncated = queryTruncated || keptCore.length < core.length || keptBus.length < bus.length;
   return { stations, truncated };
 }
 
@@ -825,16 +833,59 @@ export function clearStationCache(): void {
   stationCache.clear();
   polygonStationCache.clear();
   cityBoundaryCache.clear();
-  persistentClear("stations");
+  persistentClear("stations-v2");
   persistentClear("boundary");
 }
 
 const STATION_QUERY_LIMIT = 15000;
+const STATION_BUS_QUERY_LIMIT = 25000;
 const MAX_BOARD_STATIONS = 3000;
 
 export function stationQuery(bounds: Bounds): string {
   const bb = bboxStr(bounds);
-  return `[out:json][timeout:60];(${stationSelector(bb, { tramStops: true })});out center ${STATION_QUERY_LIMIT};`;
+  return `[out:json][timeout:60];(${stationSelector(bb, { tramStops: true, busStops: true })});out center ${STATION_QUERY_LIMIT};`;
+}
+
+function stationCoreQuery(bounds: Bounds): string {
+  const bb = bboxStr(bounds);
+  return `[out:json][timeout:60];(${stationSelector(bb, { tramStops: true, busStops: false })});out center ${STATION_QUERY_LIMIT};`;
+}
+
+function stationBusQuery(bounds: Bounds): string {
+  const bb = bboxStr(bounds);
+  return `[out:json][timeout:60];(nwr["highway"="bus_stop"](${bb});nwr["public_transport"~"^(platform|stop_position)$"]["bus"="yes"](${bb}););out center ${STATION_BUS_QUERY_LIMIT};`;
+}
+
+/**
+ * Fetch rail/metro/tram/ferry/bus-station elements separately from ordinary bus stops.
+ * Mixing both in one capped Overpass query lets thousands of bus stops fill the response
+ * limit and hide subway/rail stations (especially in New York City). The two queries run
+ * in parallel; if the optional bus-stop lookup fails, the core stations still load.
+ */
+async function fetchAllStationElements(
+  bounds: Bounds,
+  signal?: AbortSignal,
+): Promise<{ elements: OverpassElement[]; truncated: boolean }> {
+  const [core, bus] = await Promise.allSettled([
+    runOverpass(stationCoreQuery(bounds), 60000, { nonEmpty: true, signal }),
+    runOverpass(stationBusQuery(bounds), 60000, { nonEmpty: true, signal }),
+  ]);
+  if (core.status === "rejected") throw core.reason;
+  let busElements: OverpassElement[] = [];
+  let busTruncated = false;
+  if (bus.status === "fulfilled") {
+    busElements = bus.value;
+    busTruncated = busElements.length >= STATION_BUS_QUERY_LIMIT;
+  } else if (signal?.aborted) {
+    throw bus.reason;
+  } else {
+    // Bus stops are optional when the bus lookup times out/fails; core stations still load.
+    busTruncated = true;
+  }
+  return {
+    elements: [...core.value, ...busElements],
+    truncated: core.value.length >= STATION_QUERY_LIMIT || busTruncated,
+  };
 }
 
 /**
@@ -851,20 +902,20 @@ export async function fetchTransitStationsInBoundary(
   const key = `poly:${boundsKey(bounds)}|${rings.length}|${rings[0]?.outer.length ?? 0}|${rings[0]?.outer[0]?.lat.toFixed(4) ?? ""}`;
   if (force) {
     polygonStationCache.delete(key);
-    persistentClear("stations");
+    persistentClear("stations-v2");
   }
   const existing = polygonStationCache.get(key);
   if (existing) return existing;
-  const saved = persistentGet<{ stations: TransitStation[]; truncated: boolean }>("stations", key);
+  const saved = persistentGet<{ stations: TransitStation[]; truncated: boolean }>("stations-v2", key);
   if (saved) {
     const hit = Promise.resolve(saved);
     polygonStationCache.set(key, hit);
     return hit;
   }
   const promise = (async () => {
-    const elements = await runOverpass(stationQuery(bounds), 60000, { nonEmpty: true, signal });
-    const result = normalizeStations(elements, center, 0, elements.length >= STATION_QUERY_LIMIT, (st) => pointInBoundary(rings, st));
-    persistentSet("stations", key, result, 6);
+    const { elements, truncated } = await fetchAllStationElements(bounds, signal);
+    const result = normalizeStations(elements, center, 0, truncated, (st) => pointInBoundary(rings, st));
+    persistentSet("stations-v2", key, result, 6);
     return result;
   })().catch((err) => {
     if (polygonStationCache.get(key) === promise) polygonStationCache.delete(key);
@@ -941,20 +992,20 @@ export async function fetchTransitStations(
   const key = `${center.lat.toFixed(4)},${center.lng.toFixed(4)},${radiusKm.toFixed(3)}`;
   if (force) {
     stationCache.delete(key);
-    persistentClear("stations");
+    persistentClear("stations-v2");
   }
   const existing = stationCache.get(key);
   if (existing) return existing;
-  const saved = persistentGet<{ stations: TransitStation[]; truncated: boolean }>("stations", key);
+  const saved = persistentGet<{ stations: TransitStation[]; truncated: boolean }>("stations-v2", key);
   if (saved) {
     const hit = Promise.resolve(saved);
     stationCache.set(key, hit);
     return hit;
   }
   const promise = (async () => {
-    const elements = await runOverpass(stationQuery(bounds), 60000, { nonEmpty: true, signal });
-    const result = normalizeStations(elements, center, radiusKm, elements.length >= STATION_QUERY_LIMIT);
-    persistentSet("stations", key, result, 6);
+    const { elements, truncated } = await fetchAllStationElements(bounds, signal);
+    const result = normalizeStations(elements, center, radiusKm, truncated);
+    persistentSet("stations-v2", key, result, 6);
     return result;
   })().catch((err) => {
     if (stationCache.get(key) === promise) stationCache.delete(key);

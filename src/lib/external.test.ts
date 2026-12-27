@@ -143,6 +143,58 @@ describe("station normalization and deduplication", () => {
   });
 });
 
+describe("large-city station loading", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    clearStationCache();
+  });
+
+  it("never lets thousands of bus stops crowd out rail/metro stations at the board cap", () => {
+    const center = { lat: 40.7128, lng: -74.006 };
+    const elements: OverpassElement[] = [];
+    let id = 1;
+    for (let r = 0; r < 52; r++) {
+      for (let c = 0; c < 60; c++) {
+        elements.push(el(id++, center.lat + (r - 25.5) * 0.003, center.lng + (c - 29.5) * 0.003, { highway: "bus_stop", name: `Bus ${r}-${c}` }));
+      }
+    }
+    // A far-away subway station would previously be cut off by 3000+ nearer bus stops.
+    elements.push(el(id++, center.lat + 0.4, center.lng, { railway: "station", station: "subway", subway: "yes", name: "Far Rockaway-ish" }));
+    const { stations, truncated } = normalizeStations(elements, center, 60, false);
+    expect(truncated).toBe(true);
+    expect(stations).toHaveLength(3000);
+    expect(stations.some((s) => s.name === "Far Rockaway-ish" && s.kind === "subway")).toBe(true);
+    expect(stations.filter((s) => s.kind === "bus")).toHaveLength(2999);
+  });
+
+  it("fetches core stations and bus stops separately, so all core stations survive even when bus stops fail", async () => {
+    const center = { lat: 40.6128, lng: -73.906 };
+    const bounds: Bounds = { south: center.lat - 0.6, west: center.lng - 0.6, north: center.lat + 0.6, east: center.lng + 0.6 };
+    const subway = { type: "node", id: 900, lat: center.lat + 0.35, lon: center.lng, tags: { railway: "station", station: "subway", subway: "yes", name: "Coney Island" } };
+    const bus = { type: "node", id: 901, lat: center.lat, lon: center.lng, tags: { highway: "bus_stop", name: "Bus Stop" } };
+    const queries: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: unknown, init?: { body?: string }) => {
+        const body = decodeURIComponent(String(init?.body ?? ""));
+        queries.push(body);
+        if (body.includes('["highway"="bus_stop"]')) {
+          // Simulate the optional bus-stop query failing on every mirror.
+          return new Response("upstream error", { status: 500 });
+        }
+        return new Response(JSON.stringify({ elements: [subway] }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }),
+    );
+    const res = await fetchTransitStations(center, 45, bounds);
+    expect(res.stations.map((s) => s.name)).toContain("Coney Island");
+    expect(res.stations.some((s) => s.kind === "bus")).toBe(false);
+    expect(res.truncated).toBe(true); // bus lookup unavailable, core still loaded
+    expect(queries.some((q) => q.includes('["highway"="bus_stop"]'))).toBe(true);
+    expect(queries.some((q) => q.includes('["railway"~"^(station|halt)$"]') && !q.includes('["highway"="bus_stop"]'))).toBe(true);
+    expect(bus).toBeDefined();
+  });
+});
+
 describe("Overpass selectors", () => {
   const bounds = { south: 50.2, west: 30.2, north: 50.6, east: 30.9 };
 

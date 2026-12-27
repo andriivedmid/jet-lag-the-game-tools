@@ -986,7 +986,7 @@ export default function SetupScreen() {
                     </strong>
                     <span>
                       {allStations.length !== stations.length ? `Filtered from ${allStations.length} stations ${cityMode ? "inside the city boundary" : "in the circle"}. ` : ""}
-                      Possible hiding locations are the stations themselves. {stationsTruncated ? "Results were capped — nearest to the centre were kept." : "Yellow dots on the map are stations."}
+                      Possible hiding locations are the stations themselves. {stationsTruncated ? "Bus stops are capped nearest the centre — rail, metro, tram and ferry stations are always kept in full." : "Yellow dots on the map are stations."}
                     </span>
                   </div>
                 </>
