@@ -175,11 +175,21 @@ export interface PendingQuestion {
   };
 }
 
-/** Exact, serializable spatial rule for simple impossible-area cuts (rendered analytically). */
+/**
+ * Exact, serializable spatial rule for the impossible-area overlay. Every rule is drawn as
+ * true vector geometry on a screen-resolution canvas (no geographic raster grid).
+ */
 export type AreaOp =
+  /** Circle around `center`; `keepInside` keeps the disc, otherwise the outside. */
   | { kind: "radar"; center: LatLng; radiusM: number; keepInside: boolean }
+  /** Half-plane of points closer to `to` than `from` (or the opposite). */
   | { kind: "thermometer"; from: LatLng; to: LatLng; keepHotter: boolean }
-  | { kind: "coord"; axis: "lat" | "lng"; floor: number; same: boolean };
+  /** Integer latitude/longitude degree band. */
+  | { kind: "coord"; axis: "lat" | "lng"; floor: number; same: boolean }
+  /** Union of polygons; each polygon is an array of rings (outer ring + holes, even-odd fill). */
+  | { kind: "polygons"; polygons: LatLng[][][]; keepInside: boolean }
+  /** Distance buffer: all points within `radiusM` of any path segment or point (or outside it). */
+  | { kind: "buffer"; paths: LatLng[][]; points: LatLng[]; radiusM: number; keepInside: boolean };
 
 export interface AnswerComputation {
   answer: string;
@@ -187,10 +197,8 @@ export interface AnswerComputation {
   detail: string;
   negative: boolean;
   keep: (lat: number, lng: number, index: number) => boolean;
-  /** Coordinate-only version of keep used to grey out the impossible board area. */
-  areaKeep?: (lat: number, lng: number) => boolean;
-  /** Exact area rule (radar circle / thermometer half-plane / coordinate band), rendered at high resolution. */
-  areaOp?: AreaOp;
+  /** Exact area rules (circles, half-planes, polygons, distance buffers) intersected in order. */
+  areaOps?: AreaOp[];
   rewardOverride?: { draw: number; keep: number };
   dataNote?: string;
   /** Optional extra chop radius limitation is handled inside keep. */

@@ -222,9 +222,8 @@ describe("radar answers, stations and draws", () => {
     const ops = useGame.getState().board!.areaOps!;
     expect(ops).toHaveLength(1);
     expect(ops[0].kind).toBe("radar");
-    // The raster area mask stays untouched for simple exact rules (rendered analytically).
-    const cells = decodeMask(useGame.getState().board!.areaMask!);
-    expect(cells.some((v) => v === 1)).toBe(true);
+    // Impossible area is stored only as exact vector operations; there is no raster area mask.
+    expect("areaMask" in useGame.getState().board!).toBe(false);
   });
 
   it("yes: keeps only stations within 1 mi, draws 2 keep 1, then auto-returns to the seeker view", async () => {

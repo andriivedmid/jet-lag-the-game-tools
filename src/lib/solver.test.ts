@@ -6,6 +6,7 @@ import {
   clearAdminCaches,
   clearPoiCache,
   clearStationCache,
+  clearWeatherCache,
   nearestAmong,
   nearestPoiToPoint,
   parseAdminString,
@@ -68,12 +69,14 @@ beforeEach(() => {
   clearPoiCache();
   clearStationCache();
   clearGeoFeatureCaches();
+  clearWeatherCache();
 });
 afterEach(() => {
   vi.restoreAllMocks();
   clearAdminCaches();
   clearPoiCache();
   clearGeoFeatureCaches();
+  clearWeatherCache();
 });
 
 describe("radar", () => {
@@ -291,6 +294,13 @@ describe("administrative divisions & country", () => {
     expect(res.keep(STATIONS[1].lat, STATIONS[1].lng, 1)).toBe(true); // Beta: North State
     expect(res.keep(STATIONS[2].lat, STATIONS[2].lng, 2)).toBe(false); // Gamma: South State
     expect(res.keep(STATIONS[3].lat, STATIONS[3].lng, 3)).toBe(true); // Delta: unknown → kept
+    // The impossible area uses the exact division polygon, not a raster grid.
+    expect(res.areaOps).toHaveLength(1);
+    expect(res.areaOps![0].kind).toBe("polygons");
+    if (res.areaOps![0].kind === "polygons") {
+      expect(res.areaOps![0].keepInside).toBe(true);
+      expect(res.areaOps![0].polygons.length).toBeGreaterThan(0);
+    }
   });
 
   it("2nd admin division: Yes keeps only stations in the same county/city division", async () => {
@@ -327,6 +337,7 @@ describe("administrative divisions & country", () => {
     expect(res.keep(STATIONS[2].lat, STATIONS[2].lng, 2)).toBe(true); // Gamma County
     expect(res.keep(STATIONS[3].lat, STATIONS[3].lng, 3)).toBe(true); // unknown
     expect(rewardFor(adminPending(2, "expert"), "expert", res)).toEqual({ draw: 4, keep: 2 });
+    expect(res.areaOps?.[0]).toMatchObject({ kind: "polygons", keepInside: false });
   });
 
   it("country matching compares admin_level 2 and eliminates stations in the seekers' country on No", async () => {
@@ -375,6 +386,14 @@ describe("matching & measuring with OpenStreetMap POIs", () => {
     expect(keptAt(res, 37.779, -122.42)).toBe(true);
     expect(keptAt(res, 37.75, -122.44)).toBe(false);
     expect(keptAt(res, 37.76, -122.4)).toBe(false);
+    // Area rule: the exact Voronoi cell polygon of the seekers' nearest museum.
+    expect(res.areaOps).toHaveLength(1);
+    const op = res.areaOps![0];
+    expect(op.kind).toBe("polygons");
+    if (op.kind === "polygons") {
+      expect(op.keepInside).toBe(true);
+      expect(op.polygons[0][0].length).toBeGreaterThanOrEqual(3);
+    }
   });
 
   it("different nearest museum: keeps everything except the seeker's region", async () => {
@@ -410,6 +429,8 @@ describe("matching & measuring with OpenStreetMap POIs", () => {
     expect(res.answer).toBe("closer");
     expect(keptAt(res, hider.lat, hider.lng)).toBe(true);
     expect(keptAt(res, 37.78, -122.45)).toBe(false);
+    expect(res.areaOps?.[0]).toMatchObject({ kind: "buffer", keepInside: true, paths: [] });
+    if (res.areaOps?.[0].kind === "buffer") expect(res.areaOps[0].points).toHaveLength(museums.length);
   });
 
   it("measuring: further keeps points farther from any museum than the seekers are", async () => {
@@ -437,6 +458,9 @@ describe("matching & measuring with OpenStreetMap POIs", () => {
     expect(keptAt(res, 37.74, -122.42)).toBe(false);
     expect(keptAt(res, 37.76, -122.4)).toBe(false);
     expect(rewardFor(p, "standard", res)).toEqual({ draw: 4, keep: 2 });
+    // Area rule: reach circle intersected with the target museum's Voronoi cell.
+    expect(res.areaOps?.map((o) => o.kind)).toEqual(["radar", "polygons"]);
+    expect(res.areaOps?.[0]).toMatchObject({ kind: "radar", keepInside: true });
   });
 
   it("tentacles: says not within reach when the hider is outside the radius", async () => {
@@ -448,6 +472,7 @@ describe("matching & measuring with OpenStreetMap POIs", () => {
     expect(res.answer).toBe("outside");
     expect(keptAt(res, hider.lat, hider.lng)).toBe(true);
     expect(keptAt(res, seeker.lat, seeker.lng)).toBe(false);
+    expect(res.areaOps).toEqual([{ kind: "radar", center: seeker, radiusM: 1609, keepInside: false }]);
   });
 
   it("nearest helpers agree on a simple layout", () => {
@@ -507,6 +532,10 @@ describe("auto-chopped map questions", () => {
     expect(res.answer).toBe("yes");
     expect(res.keep(hider.lat, hider.lng, 0)).toBe(true);
     expect(res.keep(37.76, -122.44, 1)).toBe(false);
+    // Area rule: a 220 m vector buffer around the line's stop points.
+    const op = res.areaOps?.[0];
+    expect(op).toMatchObject({ kind: "buffer", keepInside: true, paths: [], radiusM: 220 });
+    if (op?.kind === "buffer") expect(op.points).toHaveLength(2);
   });
 
   it("landmass matching compares which OSM island (or the mainland) each point is on", async () => {
@@ -549,6 +578,43 @@ describe("auto-chopped map questions", () => {
     // Seekers are on the mainland; a No keeps the other landmass (Island X) and eliminates the mainland.
     expect(res.keep(seeker.lat, seeker.lng, 0)).toBe(false);
     expect(res.keep(hider.lat, hider.lng, 1)).toBe(true);
+    // Area rule: the island polygons kept inside (mainland = outside all islands).
+    expect(res.areaOps?.[0]).toMatchObject({ kind: "polygons", keepInside: true });
+    if (res.areaOps?.[0].kind === "polygons") expect(res.areaOps[0].polygons.length).toBe(1);
+  });
+
+  it("metro tentacles outside reach shrink the possible area to outside the reach circle", async () => {
+    const seeker = { lat: center.lat, lng: center.lng };
+    const hider = { lat: center.lat + 0.08, lng: center.lng };
+    const p = pending({ category: "tentacles", kind: "metro-tentacle", at: seeker, params: { radiusM: 2500, radiusLabel: "1.6 mi" } });
+    const res = await computeAnswer(p, ctx(hider));
+    expect(res.answer).toBe("outside");
+    expect(res.areaOps).toEqual([{ kind: "radar", center: seeker, radiusM: 2500, keepInside: false }]);
+  });
+
+  it("body-of-water measuring stores a vector distance buffer around the water features", async () => {
+    const lake = { lat: center.lat + 0.01, lng: center.lng };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({ elements: [{ type: "node", id: 77, lat: lake.lat, lon: lake.lng, tags: { natural: "water", name: "Test Lake" } }] }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+      ),
+    );
+    const seeker = { lat: center.lat, lng: center.lng + 0.01 };
+    const hider = { lat: center.lat + 0.004, lng: center.lng };
+    const p = pending({ category: "measuring", kind: "water-measure", at: seeker, params: {} });
+    const res = await computeAnswer(p, ctx(hider));
+    expect(res.answer).toBe("closer");
+    const op = res.areaOps?.[0];
+    expect(op).toMatchObject({ kind: "buffer", keepInside: true, paths: [] });
+    if (op?.kind === "buffer") {
+      expect(op.points).toHaveLength(1);
+      expect(op.radiusM).toBeGreaterThan(0);
+    }
   });
 });
 
@@ -583,5 +649,40 @@ describe("weather sampling", () => {
     expect(weatherValueLabel("wind", 10, "imperial")).toBe("6 mph");
     expect(weatherValueLabel("humidity", 53.6, "metric")).toBe("54%");
     expect(weatherValueLabel("air", 33.2, "metric")).toBe("33 EAQI");
+  });
+
+  it("turns a higher/lower weather answer into vector contour polygons, not a raster grid", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: unknown) => {
+        // k = 8 → 64 points per request, row-major south→north, west→east.
+        // Temperature rises linearly from 10°C at the west edge to 20°C at the east edge.
+        const temps = Array.from({ length: 64 }, (_, i) => 10 + (10 * (i % 8)) / 7);
+        const payload = String(url).includes("air-quality")
+          ? Array.from({ length: 64 }, () => ({ current: { european_aqi: 30 } }))
+          : Array.from({ length: 64 }, (_, i) => ({
+              current: { temperature_2m: temps[i], relative_humidity_2m: 50, wind_speed_10m: 5, precipitation_probability: 0 },
+            }));
+        return new Response(JSON.stringify(payload), { status: 200, headers: { "Content-Type": "application/json" } });
+      }),
+    );
+    const seeker = { lat: (bounds.south + bounds.north) / 2, lng: (bounds.west + bounds.east) / 2 };
+    const hider = { lat: seeker.lat, lng: bounds.west + 0.75 * (bounds.east - bounds.west) };
+    const p = pending({ category: "weather", kind: "weather", at: seeker, params: { weatherKey: "temperature" } });
+    const res = await computeAnswer(p, ctx(hider));
+    expect(res.answer).toBe("higher");
+    const op = res.areaOps?.[0];
+    expect(op?.kind).toBe("polygons");
+    if (op?.kind === "polygons") {
+      expect(op.keepInside).toBe(true);
+      expect(op.polygons).toHaveLength(1);
+      const loops = op.polygons[0];
+      expect(loops.length).toBeGreaterThan(0);
+      const lngs = loops.flat().map((q) => q.lng);
+      // The warmer half of the board: east of the seekers' longitude (plus the tolerance margin).
+      expect(Math.min(...lngs)).toBeGreaterThan(seeker.lng);
+      expect(Math.max(...lngs)).toBeLessThan(bounds.east + 0.02);
+      expect(Math.min(...loops.flat().map((q) => q.lat))).toBeLessThan(bounds.south + 0.01);
+    }
   });
 });

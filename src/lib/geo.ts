@@ -235,3 +235,57 @@ export function uid(prefix = "id"): string {
 export function boundsKey(b: Bounds): string {
   return [b.south, b.west, b.north, b.east].map((x) => x.toFixed(5)).join(",");
 }
+
+type PlanePoint = { x: number; y: number };
+
+/** Clip a convex polygon to the half-plane nx*x + ny*y <= c (Sutherland–Hodgman). */
+function clipPolygonHalfPlane(poly: PlanePoint[], nx: number, ny: number, c: number): PlanePoint[] {
+  const out: PlanePoint[] = [];
+  const eps = 1e-12;
+  for (let i = 0; i < poly.length; i++) {
+    const a = poly[i];
+    const b = poly[(i + 1) % poly.length];
+    const da = nx * a.x + ny * a.y - c;
+    const db = nx * b.x + ny * b.y - c;
+    const aIn = da <= eps;
+    const bIn = db <= eps;
+    if (aIn) out.push(a);
+    if (aIn !== bIn) {
+      const denom = da - db;
+      const t = Math.abs(denom) < 1e-18 ? 0 : da / denom;
+      out.push({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t });
+    }
+  }
+  return out;
+}
+
+/**
+ * Exact Voronoi cell of `site` among point `others`, clipped to the board bounds.
+ * Uses a local equirectangular plane (longitude scaled by cos(site latitude)), matching
+ * the distance metric used for nearest-POI answers. Returns a convex ring (or [] if the
+ * site is not nearest anywhere inside the bounds).
+ */
+export function voronoiCellPolygon(site: LatLng, others: LatLng[], bounds: Bounds): LatLng[] {
+  const cos = Math.cos((site.lat * Math.PI) / 180);
+  const sx = site.lng * cos;
+  const sy = site.lat;
+  let poly: PlanePoint[] = [
+    { x: bounds.west * cos, y: bounds.south },
+    { x: bounds.east * cos, y: bounds.south },
+    { x: bounds.east * cos, y: bounds.north },
+    { x: bounds.west * cos, y: bounds.north },
+  ];
+  for (const other of others) {
+    const ox = other.lng * cos;
+    const oy = other.lat;
+    // Compare squared distances to site (s) and other (o):
+    // |p - s|^2 <= |p - o|^2  <=>  2 p·(o - s) <= |o|^2 - |s|^2.
+    const nx = ox - sx;
+    const ny = oy - sy;
+    if (nx * nx + ny * ny < 1e-24) continue; // duplicate site position
+    const c = (ox * ox + oy * oy - sx * sx - sy * sy) / 2;
+    poly = clipPolygonHalfPlane(poly, nx, ny, c);
+    if (poly.length < 3) return [];
+  }
+  return poly.map((p) => ({ lat: p.y, lng: p.x / cos }));
+}

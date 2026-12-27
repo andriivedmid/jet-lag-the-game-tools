@@ -1,6 +1,7 @@
 import type {
   AdminArea,
   AnswerComputation,
+  AreaOp,
   Bounds,
   Category,
   GameSize,
@@ -10,6 +11,8 @@ import type {
   QuestionKind,
   TransitStation,
   Units,
+  WeatherKey,
+  WeatherTable,
 } from "../types";
 import { POI_META } from "../data/questions";
 import {
@@ -25,7 +28,6 @@ import {
   sampleWeather,
   weatherValueLabel,
 } from "./external";
-import { pointInBoundary } from "./boundary";
 import {
   distanceToPathsMeters,
   fetchElevations,
@@ -37,7 +39,8 @@ import {
   nearestWaterBody,
   transitLineStopsAt,
 } from "./geoFeatures";
-import { formatDistanceMeters, haversineMeters } from "./geo";
+import { formatDistanceMeters, haversineMeters, voronoiCellPolygon } from "./geo";
+import { extractContours } from "./organic";
 
 export interface SolverContext {
   bounds: Bounds;
@@ -177,6 +180,47 @@ function nullArea(detail: string): AnswerComputation {
   return { answer: "null", label: "Null", detail, negative: false, keep: keepAll };
 }
 
+/** Convert admin/landmass boundary rings into the polygon-set format used by AreaOp. */
+function boundaryToPolygons(rings: Array<{ outer: LatLng[]; holes: LatLng[][] }>): LatLng[][][] {
+  return rings.map((r) => [r.outer, ...r.holes]);
+}
+
+/**
+ * Contour loops of a bilinear weather field (higher/lower than a threshold), sampled on a
+ * fine grid inside the weather table and traced with marching squares. The loops are
+ * stored in the exact polygon op and filled even-odd, so the overlay stays vector-crisp.
+ */
+function weatherRegionLoops(table: WeatherTable, metric: WeatherKey, threshold: number, higher: boolean): LatLng[][] {
+  const k = table.k;
+  if (!Number.isFinite(k) || k < 2) return [];
+  const sub = 16;
+  const n = k + (k - 1) * (sub - 1);
+  const m = n + 2; // one-cell outside padding so regions touching the board edge close properly
+  const inside = new Uint8Array(m * m);
+  const { south, north, west, east } = table.bounds;
+  for (let r = 0; r < n; r++) {
+    const lat = south + ((north - south) * r) / (n - 1);
+    for (let c = 0; c < n; c++) {
+      const lng = west + ((east - west) * c) / (n - 1);
+      const v = sampleWeather(table, lat, lng, metric);
+      const ok = Number.isFinite(v) && (higher ? v > threshold : v < threshold);
+      if (ok) inside[(r + 1) * m + (c + 1)] = 1;
+    }
+  }
+  const loops = extractContours(inside, m, 0.01);
+  const out: LatLng[][] = [];
+  for (const loop of loops) {
+    // extractContours treats grid entries as nodes at (c + 0.5, r + 0.5). Original sample
+    // (rs, cs) sits at padded node (rs + 1, cs + 1), i.e. coordinate (cs + 1.5, rs + 1.5).
+    const pts: LatLng[] = loop.map(([x, y]) => ({
+      lat: south + (((y - 1.5) / (n - 1)) * (north - south)),
+      lng: west + (((x - 1.5) / (n - 1)) * (east - west)),
+    }));
+    if (pts.length >= 3) out.push(pts);
+  }
+  return out;
+}
+
 function nearestStationByCoord<T extends { lat: number; lng: number }>(stations: T[], p: LatLng): T | null {
   let best: T | null = null;
   let bestD = Infinity;
@@ -276,7 +320,7 @@ export async function computeAnswer(
       detail: `Hider is ${formatDistanceMeters(dH, units)} from the seekers (radar ${p.radiusLabel ?? formatDistanceMeters(R, units)}).`,
       negative: !yes,
       keep,
-      areaOp: { kind: "radar", center: { ...at }, radiusM: R, keepInside: yes },
+      areaOps: [{ kind: "radar", center: { ...at }, radiusM: R, keepInside: yes }],
     };
   }
 
@@ -297,7 +341,7 @@ export async function computeAnswer(
       detail: `Hider was ${formatDistanceMeters(dPrev, units)} away, now ${formatDistanceMeters(dNow, units)} away.`,
       negative: !hotter,
       keep,
-      areaOp: { kind: "thermometer", from: { ...from }, to: { ...at }, keepHotter: hotter },
+      areaOps: [{ kind: "thermometer", from: { ...from }, to: { ...at }, keepHotter: hotter }],
     };
   }
 
@@ -320,7 +364,7 @@ export async function computeAnswer(
         : `Seekers: ${deg(at[axis])} · Hider: ${deg(hider[axis])}.`,
       negative: !same,
       keep,
-      areaOp: { kind: "coord", axis, floor: bS, same },
+      areaOps: [{ kind: "coord", axis, floor: bS, same }],
     };
   }
 
@@ -363,12 +407,12 @@ export async function computeAnswer(
     if (same) detail += ` Same ${titleWord}.`;
 
     // Spatial area from the seekers' division polygon (skip country geometry, which is huge).
-    let areaKeep: ((lat: number, lng: number) => boolean) | undefined;
+    let areaOps: AreaOp[] | undefined;
     if (rank > 0 && seekerVal) {
       try {
         const geoms = await fetchAdminGeometries([seekerVal], { lat: (bounds.south + bounds.north) / 2, lng: (bounds.west + bounds.east) / 2 });
         const rings = geoms[seekerVal.id] ?? [];
-        if (rings.length) areaKeep = (lat, lng) => pointInBoundary(rings, { lat, lng }) === same;
+        if (rings.length) areaOps = [{ kind: "polygons", polygons: boundaryToPolygons(rings), keepInside: same }];
       } catch {
         // Highlight is best-effort; station elimination still works.
       }
@@ -385,7 +429,7 @@ export async function computeAnswer(
         const key = adminAreaKey(stationVals[index]);
         return same ? key === seekerKey : key !== seekerKey;
       },
-      areaKeep,
+      areaOps,
     };
   }
 
@@ -420,13 +464,23 @@ export async function computeAnswer(
     const line = lines[near.index];
     const stops = transitLineStopsAt(line, hider);
     const keep = (lat: number, lng: number) => transitLineStopsAt(line, { lat, lng }) === stops;
+    // transitLineStopsAt measures to stop points when the route has them, else to its paths.
+    const usesPoints = line.points.length > 0;
     return {
       answer: stops ? "yes" : "no",
       label: stops ? "Yes" : "No",
       detail: `Nearest transit line to the seekers: ${line.name}. It ${stops ? "stops" : "does not stop"} at the hider's station.`,
       negative: !stops,
       keep,
-      areaKeep: keep,
+      areaOps: [
+        {
+          kind: "buffer",
+          paths: usesPoints ? [] : line.paths,
+          points: usesPoints ? line.points : [],
+          radiusM: 220,
+          keepInside: stops,
+        },
+      ],
     };
   }
 
@@ -440,13 +494,25 @@ export async function computeAnswer(
     const keep = (lat: number, lng: number) => ((landmassAt(landmasses, { lat, lng })?.id ?? "mainland") === seekerId) === same;
     const hiderName = hiderLm?.name ?? "the mainland";
     const seekerName = seekerLm?.name ?? "the mainland";
+    // Islands are the mapped landmass polygons; every point outside them is the mainland.
+    let areaOps: AreaOp[] | undefined;
+    if (landmasses.length) {
+      if (seekerLm) {
+        // Seeker on an island: matching region = that island; non-matching = outside it.
+        areaOps = [{ kind: "polygons", polygons: boundaryToPolygons(seekerLm.rings), keepInside: same }];
+      } else {
+        // Seeker on the mainland: mainland = outside all islands; any island = inside any island.
+        const islands = landmasses.flatMap((lm) => boundaryToPolygons(lm.rings));
+        if (islands.length) areaOps = [{ kind: "polygons", polygons: islands, keepInside: !same }];
+      }
+    }
     return {
       answer: same ? "yes" : "no",
       label: same ? "Yes" : "No",
       detail: same ? `Both on ${hiderName}.` : `Hider: ${hiderName} · Seekers: ${seekerName}.`,
       negative: !same,
       keep,
-      areaKeep: keep,
+      areaOps,
     };
   }
 
@@ -482,12 +548,25 @@ export async function computeAnswer(
       const d = nearestWaterBody(waters, { lat, lng }).distanceM;
       return closer ? d <= dS + 1 : d > dS + 1;
     };
+    // Points within dS+1 of any water shoreline/line/point are "closer".
+    const areaOps: AreaOp[] | undefined = Number.isFinite(dS)
+      ? [
+          {
+            kind: "buffer",
+            paths: waters.flatMap((w) => w.paths),
+            points: waters.flatMap((w) => w.points),
+            radiusM: dS + 1,
+            keepInside: closer,
+          },
+        ]
+      : undefined;
     return {
       answer: closer ? "closer" : "further",
       label: closer ? "Closer" : "Further",
       detail: `Nearest named body of water: seekers ${formatDistanceMeters(dS, units)}, hider ${formatDistanceMeters(dH, units)}.`,
       negative: !closer,
       keep,
+      areaOps,
     };
   }
 
@@ -549,6 +628,7 @@ export async function computeAnswer(
       detail: `Nearest ${ordinal(rank)} admin division border: seekers ${formatDistanceMeters(dS, units)}, hider ${formatDistanceMeters(dH, units)}.`,
       negative: !closer,
       keep,
+      areaOps: [{ kind: "buffer", paths, points: [], radiusM: dS + 1, keepInside: closer }],
     };
   }
 
@@ -564,7 +644,7 @@ export async function computeAnswer(
         detail: `Hider is ${formatDistanceMeters(dHS, units)} from the seekers — outside the ${p.radiusLabel} reach of metro lines.`,
         negative: false,
         keep,
-        areaKeep: keep,
+        areaOps: [{ kind: "radar", center: { ...at }, radiusM: R, keepInside: false }],
       };
     }
     const allLines = await fetchTransitLines(bounds);
@@ -608,6 +688,12 @@ export async function computeAnswer(
     const fS = features[nearS.index];
     const fH = features[nearH.index];
     const keep = (lat: number, lng: number) => (nearestAmong(features, { lat, lng }) === nearS.index) === same;
+    // Exact Voronoi cell of the seekers' nearest POI (a convex polygon clipped to the board).
+    const cell = voronoiCellPolygon(
+      { lat: fS.lat, lng: fS.lng },
+      features.filter((_f, i) => i !== nearS.index),
+      bounds,
+    );
     return {
       answer: same ? "yes" : "no",
       label: same ? "Yes" : "No",
@@ -616,7 +702,7 @@ export async function computeAnswer(
         : `Seekers: ${fS.name} (${formatDistanceMeters(nearS.distanceM, units)}) · Hider: ${fH.name} (${formatDistanceMeters(nearH.distanceM, units)}).`,
       negative: !same,
       keep,
-      areaKeep: keep,
+      areaOps: cell.length >= 3 ? [{ kind: "polygons", polygons: [[cell]], keepInside: same }] : undefined,
       dataNote: res.truncated ? `OpenStreetMap returned the maximum number of ${meta.plural}; nearest results may be approximate.` : undefined,
     };
   }
@@ -643,7 +729,15 @@ export async function computeAnswer(
       detail: `Nearest ${meta.label.toLowerCase()}: seekers ${formatDistanceMeters(dS, units)}, hider ${formatDistanceMeters(dH, units)}.`,
       negative: !closer,
       keep,
-      areaKeep: keep,
+      areaOps: [
+        {
+          kind: "buffer",
+          paths: [],
+          points: features.map((f) => ({ lat: f.lat, lng: f.lng })),
+          radiusM: Number.isFinite(dS) ? dS + 0.05 : 0,
+          keepInside: closer,
+        },
+      ],
       dataNote: res.truncated ? `OpenStreetMap returned the maximum number of ${meta.plural}; nearest results may be approximate.` : undefined,
     };
   }
@@ -664,7 +758,7 @@ export async function computeAnswer(
         detail: `Hider is ${formatDistanceMeters(dHS, units)} from the seekers — outside the ${p.radiusLabel} reach of ${meta.plural}.`,
         negative: false,
         keep,
-        areaKeep: keep,
+        areaOps: [{ kind: "radar", center: { ...at }, radiusM: R, keepInside: false }],
         dataNote: res.truncated ? `OpenStreetMap returned the maximum number of ${meta.plural}.` : undefined,
       };
     }
@@ -680,13 +774,21 @@ export async function computeAnswer(
     const target = candidates[targetIdx];
     const dHT = haversineMeters(hider, target);
     const keep = (lat: number, lng: number) => haversineMeters({ lat, lng }, at) <= R + 0.01 && nearestAmong(candidates, { lat, lng }) === targetIdx;
+    // Within reach of the seekers AND in the target POI's Voronoi cell among reachable candidates.
+    const cell = voronoiCellPolygon(
+      { lat: target.lat, lng: target.lng },
+      candidates.filter((_f, i) => i !== targetIdx),
+      bounds,
+    );
+    const areaOps: AreaOp[] = [{ kind: "radar", center: { ...at }, radiusM: R + 0.01, keepInside: true }];
+    if (cell.length >= 3) areaOps.push({ kind: "polygons", polygons: [[cell]], keepInside: true });
     return {
       answer: "named",
       label: target.name,
       detail: `Hider is within ${p.radiusLabel} of the seekers and nearest to ${target.name} (${formatDistanceMeters(dHT, units)}). ${candidates.length} ${candidates.length === 1 ? "candidate" : "candidates"} in reach.`,
       negative: false,
       keep,
-      areaKeep: keep,
+      areaOps,
       dataNote: res.truncated ? `OpenStreetMap returned the maximum number of ${meta.plural}; nearest results may be approximate.` : undefined,
     };
   }
@@ -712,13 +814,14 @@ export async function computeAnswer(
       const d = v - vS;
       return answer === "higher" ? d > tol : d < -tol;
     };
+    const loops = answer === "equal" ? [] : weatherRegionLoops(table, metric, answer === "higher" ? vS + tol : vS - tol, answer === "higher");
     return {
       answer,
       label,
       detail: `Hider: ${fmt(vH)} · Seekers: ${fmt(vS)}. Live Open-Meteo reading, interpolated across the board.`,
       negative: false,
       keep,
-      areaKeep: keep,
+      areaOps: loops.some((l) => l.length >= 3) ? [{ kind: "polygons", polygons: [loops], keepInside: true }] : undefined,
     };
   }
 

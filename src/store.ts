@@ -54,9 +54,6 @@ import {
 import { computeAnswer, rewardFor } from "./lib/solver";
 import { pendingFromReplacement } from "./lib/pending";
 
-/** Grid resolution for the impossible-area overlay. */
-export const AREA_GRID = 128;
-
 export interface BoardState {
   /** Square bounding box around the circular board (used by overlays and map fit). */
   bounds: Bounds;
@@ -64,46 +61,12 @@ export interface BoardState {
   stations: TransitStation[];
   /** Base64 bytes, one per station: 1 = still possible, 0 = chopped. */
   mask: string;
-  /** Base64 grid bytes (AREA_GRID²) over bounds: 1 = still possible area, 0 = ruled out. */
-  areaMask?: string;
-  /** High-resolution exact area rules (radar circles, thermometer half-planes, coordinate bands). */
+  /** Exact vector area rules for the impossible-area overlay (circles, half-planes, polygons, buffers). */
   areaOps?: AreaOp[];
   /** Number of possible stations remaining. */
   remaining: number;
   /** Total number of stations inside the board. */
   total: number;
-}
-
-function openAreaMask(): string {
-  return encodeMask(new Uint8Array(AREA_GRID * AREA_GRID).fill(1));
-}
-
-function applyAreaKeep(areaMask: string | undefined, bounds: Bounds, keep: (lat: number, lng: number) => boolean): string {
-  const n = AREA_GRID;
-  let bytes: Uint8Array;
-  try {
-    bytes = areaMask ? decodeMask(areaMask) : new Uint8Array(n * n).fill(1);
-  } catch {
-    bytes = new Uint8Array(n * n).fill(1);
-  }
-  if (bytes.length !== n * n) bytes = new Uint8Array(n * n).fill(1);
-  let changed = false;
-  const latSpan = bounds.north - bounds.south;
-  const lngSpan = bounds.east - bounds.west;
-  for (let row = 0; row < n; row++) {
-    const lat = bounds.north - ((row + 0.5) / n) * latSpan;
-    const base = row * n;
-    for (let col = 0; col < n; col++) {
-      const idx = base + col;
-      if (!bytes[idx]) continue;
-      const lng = bounds.west + ((col + 0.5) / n) * lngSpan;
-      if (!keep(lat, lng)) {
-        bytes[idx] = 0;
-        changed = true;
-      }
-    }
-  }
-  return changed ? encodeMask(bytes) : areaMask ?? encodeMask(bytes);
 }
 
 export interface MapPreview {
@@ -449,7 +412,6 @@ export const useGame = create<GameStore>()(
             bounds,
             stations: inside,
             mask: encodeMask(cells),
-            areaMask: openAreaMask(),
             areaOps: [],
             remaining: total,
             total,
@@ -615,8 +577,7 @@ export const useGame = create<GameStore>()(
             eliminated--;
           }
           const remaining = curBoard.remaining - eliminated;
-          const areaMask = computed.areaKeep ? applyAreaKeep(curBoard.areaMask, curBoard.bounds, computed.areaKeep) : curBoard.areaMask;
-          const areaOps = computed.areaOp ? [...(curBoard.areaOps ?? []), computed.areaOp] : curBoard.areaOps;
+          const areaOps = computed.areaOps?.length ? [...(curBoard.areaOps ?? []), ...computed.areaOps] : curBoard.areaOps;
 
           const active = cur.activeCurses.map((c) => ({ ...c }));
           const flags = { ...cur.flags };
@@ -709,7 +670,7 @@ export const useGame = create<GameStore>()(
           };
 
           set({
-            board: { ...curBoard, mask: encodeMask(maskBytes), areaMask, areaOps, remaining },
+            board: { ...curBoard, mask: encodeMask(maskBytes), areaOps, remaining },
             pendingQuestion: null,
             draws,
             deck,
@@ -1041,7 +1002,7 @@ export const useGame = create<GameStore>()(
           atSec: s.elapsedSec,
         };
         set({
-          board: { ...s.board, mask: encodeMask(cells), areaMask: openAreaMask(), areaOps: [], remaining: total },
+          board: { ...s.board, mask: encodeMask(cells), areaOps: [], remaining: total },
           phase: "seeking",
           moveFromStationId: null,
           clockRunning: true,
@@ -1366,7 +1327,18 @@ export const useGame = create<GameStore>()(
     }),
     {
       name: "hsc-board-chop-v2",
-      version: 1,
+      version: 3,
+      // Drop the old 128×128 raster impossible-area mask from saved boards; impossible area
+      // is now stored only as exact vector operations (`areaOps`).
+      migrate: (persisted) => {
+        const state = persisted as { board?: Record<string, unknown> } & Record<string, unknown>;
+        if (!state || typeof state !== "object" || !state.board || typeof state.board !== "object") return persisted;
+        const { areaMask: _legacyAreaMask, ...board } = state.board;
+        return {
+          ...state,
+          board: { ...board, areaOps: Array.isArray(board.areaOps) ? board.areaOps : [] },
+        };
+      },
       storage: createJSONStorage(() => (typeof window !== "undefined" && window.localStorage ? window.localStorage : fallbackStorage)),
       partialize: (s) => ({
         screen: s.screen,

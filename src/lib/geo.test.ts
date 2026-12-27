@@ -8,7 +8,9 @@ import {
   encodeMask,
   haversineMeters,
   makeCellCenters,
+  voronoiCellPolygon,
 } from "./geo";
+import { pointInBoundary } from "./boundary";
 
 describe("geo & board helpers", () => {
   it("creates square-ish bounds around a center", () => {
@@ -46,5 +48,33 @@ describe("geo & board helpers", () => {
     // Top-left corner is row 0, col 0; bottom-right is the last index.
     expect(cellIndexAt(b, GRID_N, { lat: b.north - 0.001, lng: b.west + 0.001 })).toBe(0);
     expect(cellIndexAt(b, GRID_N, { lat: b.south + 0.001, lng: b.east - 0.001 })).toBe(GRID_N * GRID_N - 1);
+  });
+
+  it("clips exact Voronoi cells for point sites to the board bounds", () => {
+    const b = boundsFor({ lat: 37.7749, lng: -122.4194 }, 2.5);
+    const site = { lat: 37.775, lng: -122.419 };
+    const others = [
+      { lat: 37.78, lng: -122.41 },
+      { lat: 37.77, lng: -122.43 },
+      { lat: 37.769, lng: -122.418 },
+    ];
+    const cell = voronoiCellPolygon(site, others, b);
+    expect(cell.length).toBeGreaterThanOrEqual(3);
+    const rings = [{ outer: cell, holes: [] }];
+    expect(pointInBoundary(rings, site)).toBe(true);
+    // Every other site lies outside this cell; points on the site's side of each bisector are inside.
+    for (const o of others) {
+      expect(pointInBoundary(rings, o)).toBe(false);
+      const nearSite = { lat: site.lat + (o.lat - site.lat) * 0.3, lng: site.lng + (o.lng - site.lng) * 0.3 };
+      expect(pointInBoundary(rings, nearSite)).toBe(true);
+      expect(pointInBoundary(rings, { lat: site.lat + (o.lat - site.lat) * 0.7, lng: site.lng + (o.lng - site.lng) * 0.7 })).toBe(false);
+    }
+    // Cell vertices never leave the board bounds.
+    for (const p of cell) {
+      expect(p.lat).toBeGreaterThanOrEqual(b.south - 1e-9);
+      expect(p.lat).toBeLessThanOrEqual(b.north + 1e-9);
+      expect(p.lng).toBeGreaterThanOrEqual(b.west - 1e-9);
+      expect(p.lng).toBeLessThanOrEqual(b.east + 1e-9);
+    }
   });
 });
