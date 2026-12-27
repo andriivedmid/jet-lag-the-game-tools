@@ -2463,62 +2463,214 @@ h1 {
   z-index: 900;
   right: 14px;
   top: 14px;
-  width: min(310px, calc(100% - 28px));
-  padding: 12px 13px;
+  width: min(340px, calc(100% - 28px));
+  padding: 14px;
+  background: rgba(255, 253, 248, 0.97);
+  backdrop-filter: blur(14px);
   border: 1.5px solid var(--ink);
-  border-radius: 14px;
-  box-shadow: 3px 3px 0 var(--ink);
+  border-radius: 18px;
+  box-shadow: 5px 5px 0 var(--ink), 0 18px 44px rgba(18, 24, 38, 0.22);
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 9px;
+  animation: travel-in 0.16s ease-out;
+}
+@keyframes travel-in {
+  from {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+.travel-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+}
+.travel-icon {
+  width: 32px;
+  height: 32px;
+  border-radius: 10px;
+  background: var(--gold);
+  border: 1.5px solid var(--ink);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+.travel-head > div {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
 }
 .travel-kicker {
   font-family: var(--font-mono);
   font-size: 8.5px;
+  font-weight: 700;
   letter-spacing: 0.1em;
   color: var(--muted);
 }
 .travel-prompt strong {
-  font-size: 14px;
+  font-family: var(--font-display);
+  font-size: 17px;
+  letter-spacing: -0.02em;
+  line-height: 1.15;
+}
+.travel-close {
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  border: 1.25px solid transparent;
+  background: transparent;
+  color: var(--ink-soft);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+.travel-close:hover {
+  border-color: var(--ink);
+  background: var(--cream);
+  color: var(--ink);
 }
 .travel-route {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px 7px;
+  background: var(--paper);
+  border: 1.25px solid rgba(18, 24, 38, 0.18);
+  border-radius: 11px;
+  padding: 8px 9px;
   font-family: var(--font-mono);
   font-size: 10px;
   color: var(--ink-soft);
 }
-.travel-maps-link {
-  font-size: 11.5px;
+.travel-route > span:not(.travel-arrow) {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+.travel-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  border: 1.25px solid var(--ink);
+  display: inline-block;
+  flex: none;
+}
+.travel-dot.from {
+  background: var(--lime);
+}
+.travel-dot.to {
+  background: var(--coral);
+}
+.travel-arrow {
+  color: var(--muted);
   font-weight: 700;
-  color: #1d4ed8;
-  text-decoration: underline;
+}
+.travel-maps-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 7px 10px;
+  border: 1.25px solid var(--ink);
+  border-radius: 10px;
+  background: var(--teal-soft);
+  color: var(--ink);
+  font-size: 11.5px;
+  font-weight: 800;
+  text-decoration: none;
+  box-shadow: 2px 2px 0 var(--ink);
+  transition: transform 0.1s ease, box-shadow 0.1s ease;
+}
+.travel-maps-link:hover {
+  transform: translate(-1px, -1px);
+  box-shadow: 3px 3px 0 var(--ink);
+  text-decoration: none;
+}
+.travel-input-label {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+  margin-bottom: -3px;
 }
 .travel-input-row {
   display: flex;
-  align-items: center;
-  gap: 6px;
-  margin-top: 2px;
+  align-items: stretch;
+  border: 1.5px solid var(--ink);
+  border-radius: 12px;
+  overflow: hidden;
+  background: #fff;
+  box-shadow: 2px 2px 0 rgba(18, 24, 38, 0.85);
 }
 .travel-input-row input {
-  width: 110px;
-  border: 1.5px solid var(--ink);
-  border-radius: 9px;
-  padding: 7px 9px;
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  padding: 10px 12px;
   font-family: var(--font-mono);
-  font-size: 13px;
-  background: #fff;
+  font-size: 18px;
+  font-weight: 700;
+  background: transparent;
+  color: var(--ink);
+}
+.travel-input-row input::placeholder {
+  color: rgba(18, 24, 38, 0.28);
+  font-weight: 500;
 }
 .travel-input-row span {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 12px;
+  background: var(--cream);
+  border-left: 1.5px solid var(--ink);
+  font-family: var(--font-mono);
   font-size: 11px;
+  font-weight: 700;
   color: var(--ink-soft);
 }
 .travel-actions {
   display: flex;
-  gap: 6px;
-  margin-top: 4px;
+  gap: 8px;
+  margin-top: 2px;
 }
 .travel-actions .btn {
-  padding: 7px 10px;
-  font-size: 12px;
+  flex: 1;
+  padding: 10px 12px;
+  font-size: 12.5px;
+  font-weight: 800;
+  justify-content: center;
+}
+.travel-actions .btn.ghost {
+  flex: 0 0 auto;
+  min-width: 74px;
+}
+.travel-foot {
+  font-size: 10px;
+  line-height: 1.3;
+  color: var(--muted);
+  text-align: center;
+}
+@media (max-width: 760px) {
+  .travel-prompt {
+    top: auto;
+    bottom: 78px;
+    left: 10px;
+    right: 10px;
+    width: auto;
+  }
 }
 .endgame-entry {
   margin-bottom: 12px;

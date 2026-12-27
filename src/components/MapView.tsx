@@ -1134,34 +1134,57 @@ export default function MapView() {
       </div>
 
       {travelPrompt && (
-        <div className="travel-prompt glass" role="dialog" aria-label="Travel time">
-          <span className="travel-kicker">TRY MODE · TRAVEL TIME</span>
-          <strong>How long did it take to travel?</strong>
-          <p className="travel-route">
-            {formatCoord(travelPrompt.from)} → {formatCoord(travelPrompt.to)}
-          </p>
+        <div className="travel-prompt" role="dialog" aria-label="Travel time">
+          <div className="travel-head">
+            <span className="travel-icon">
+              <Navigation size={16} />
+            </span>
+            <div>
+              <span className="travel-kicker">TRY MODE · TRAVEL TIME</span>
+              <strong>How long did the trip take?</strong>
+            </div>
+            <button type="button" className="travel-close" onClick={() => setTravelPrompt(null)} aria-label="Skip travel time">
+              <X size={15} />
+            </button>
+          </div>
+          <div className="travel-route">
+            <span>
+              <i className="travel-dot from" /> {formatCoord(travelPrompt.from)}
+            </span>
+            <span className="travel-arrow">→</span>
+            <span>
+              <i className="travel-dot to" /> {formatCoord(travelPrompt.to)}
+            </span>
+          </div>
           <a
             className="travel-maps-link"
             target="_blank"
             rel="noreferrer"
             href={`https://www.google.com/maps/dir/?api=1&origin=${travelPrompt.from.lat},${travelPrompt.from.lng}&destination=${travelPrompt.to.lat},${travelPrompt.to.lng}&travelmode=transit`}
           >
-            Open Google Maps directions ↗
+            Check time on Google Maps ↗
           </a>
+          <label className="travel-input-label" htmlFor="travel-minutes">
+            Time it took you
+          </label>
           <div className="travel-input-row">
             <input
+              id="travel-minutes"
               type="number"
               min={0}
               step="any"
               value={travelPrompt.minutes}
               autoFocus
               onChange={(e) => setTravelPrompt((p) => (p ? { ...p, minutes: e.target.value } : p))}
-              placeholder="Minutes"
+              placeholder="0"
               aria-label="Travel time in minutes"
             />
-            <span>minutes</span>
+            <span>min</span>
           </div>
           <div className="travel-actions">
+            <button type="button" className="btn ghost" onClick={() => setTravelPrompt(null)}>
+              Skip
+            </button>
             <button
               type="button"
               className="btn primary"
@@ -1173,10 +1196,8 @@ export default function MapView() {
             >
               Add to clock
             </button>
-            <button type="button" className="btn ghost" onClick={() => setTravelPrompt(null)}>
-              Skip
-            </button>
           </div>
+          <p className="travel-foot">The entered travel time is added to the round clock.</p>
         </div>
       )}
     </div>
