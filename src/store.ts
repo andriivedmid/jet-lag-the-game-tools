@@ -63,6 +63,10 @@ export interface BoardState {
   mask: string;
   /** Exact vector area rules for the impossible-area overlay (circles, half-planes, polygons, buffers). */
   areaOps?: AreaOp[];
+  /** Station IDs manually ruled out by the seekers; their hiding zones are ruled out too. */
+  manualRuledOut?: string[];
+  /** Station IDs eliminated by answered questions (a manual toggle cannot reopen these). */
+  autoRuledOut?: string[];
   /** Number of possible stations remaining. */
   remaining: number;
   /** Total number of stations inside the board. */
@@ -146,6 +150,7 @@ export interface GameStore extends PersistedState {
   setMapPreview: (p: MapPreview | null) => void;
   setSeeker: (p: LatLng) => void;
   setHider: (p: LatLng) => boolean;
+  toggleStationRuledOut: (stationId: string) => void;
   askQuestion: (pq: PendingQuestion) => void;
   answerPending: (override?: string) => Promise<boolean>;
   vetoPending: () => boolean;
@@ -413,6 +418,8 @@ export const useGame = create<GameStore>()(
             stations: inside,
             mask: encodeMask(cells),
             areaOps: [],
+            manualRuledOut: [],
+            autoRuledOut: [],
             remaining: total,
             total,
           },
@@ -504,6 +511,54 @@ export const useGame = create<GameStore>()(
         return true;
       },
 
+      toggleStationRuledOut: (stationId) => {
+        const s = get();
+        if (!s.board || s.role !== "seeker" || s.phase !== "seeking") return;
+        const idx = s.board.stations.findIndex((st) => st.id === stationId);
+        if (idx < 0) return;
+        const st = s.board.stations[idx];
+        const mask = decodeMask(s.board.mask);
+        const manual = new Set(s.board.manualRuledOut ?? []);
+        const auto = new Set(s.board.autoRuledOut ?? []);
+        let remaining = s.board.remaining;
+        if (manual.has(stationId)) {
+          manual.delete(stationId);
+          // A station eliminated by a question stays ruled out — only the manual zone
+          // exclusion is undone.
+          if (!auto.has(stationId) && mask[idx] === 0) {
+            mask[idx] = 1;
+            remaining += 1;
+          }
+          get().pushToast(
+            "info",
+            auto.has(stationId) ? "Zone restored" : "Station restored",
+            auto.has(stationId)
+              ? `${st.name} is still ruled out by an answer, but its hiding zone is no longer manually ruled out.`
+              : `${st.name} and its hiding zone are possible again.`,
+          );
+        } else {
+          manual.add(stationId);
+          if (mask[idx] === 1) {
+            mask[idx] = 0;
+            remaining -= 1;
+          }
+          get().pushToast(
+            "info",
+            "Station ruled out",
+            `${st.name} will not be the hideout, and its hiding zone is ruled out on the map.`,
+          );
+        }
+        set({
+          board: {
+            ...s.board,
+            mask: encodeMask(mask),
+            remaining,
+            manualRuledOut: [...manual],
+            autoRuledOut: [...auto],
+          },
+        });
+      },
+
       askQuestion: (pq) => {
         set({
           pendingQuestion: pq,
@@ -564,17 +619,22 @@ export const useGame = create<GameStore>()(
           const maskBytes = decodeMask(curBoard.mask);
           const hIdx = stationIndexForPoint(curBoard.stations, cur.hider);
           const hWasAlive = hIdx >= 0 && maskBytes[hIdx] === 1;
+          const autoRuledOut = new Set(curBoard.autoRuledOut ?? []);
           let eliminated = 0;
           for (let i = 0; i < curBoard.stations.length; i++) {
-            if (maskBytes[i] && !computed.keep(curBoard.stations[i].lat, curBoard.stations[i].lng, i)) {
-              maskBytes[i] = 0;
-              eliminated++;
+            if (!computed.keep(curBoard.stations[i].lat, curBoard.stations[i].lng, i)) {
+              autoRuledOut.add(curBoard.stations[i].id);
+              if (maskBytes[i]) {
+                maskBytes[i] = 0;
+                eliminated++;
+              }
             }
           }
           // The hider's actual station can never be eliminated by a truthful answer.
           if (hWasAlive && maskBytes[hIdx] === 0) {
             maskBytes[hIdx] = 1;
             eliminated--;
+            autoRuledOut.delete(curBoard.stations[hIdx].id);
           }
           const remaining = curBoard.remaining - eliminated;
           const areaOps = computed.areaOps?.length ? [...(curBoard.areaOps ?? []), ...computed.areaOps] : curBoard.areaOps;
@@ -670,7 +730,14 @@ export const useGame = create<GameStore>()(
           };
 
           set({
-            board: { ...curBoard, mask: encodeMask(maskBytes), areaOps, remaining },
+            board: {
+              ...curBoard,
+              mask: encodeMask(maskBytes),
+              areaOps,
+              remaining,
+              manualRuledOut: curBoard.manualRuledOut ?? [],
+              autoRuledOut: [...autoRuledOut],
+            },
             pendingQuestion: null,
             draws,
             deck,
@@ -1002,7 +1069,7 @@ export const useGame = create<GameStore>()(
           atSec: s.elapsedSec,
         };
         set({
-          board: { ...s.board, mask: encodeMask(cells), areaOps: [], remaining: total },
+          board: { ...s.board, mask: encodeMask(cells), areaOps: [], manualRuledOut: [], autoRuledOut: [], remaining: total },
           phase: "seeking",
           moveFromStationId: null,
           clockRunning: true,
@@ -1327,16 +1394,36 @@ export const useGame = create<GameStore>()(
     }),
     {
       name: "hsc-board-chop-v2",
-      version: 3,
+      version: 4,
       // Drop the old 128×128 raster impossible-area mask from saved boards; impossible area
-      // is now stored only as exact vector operations (`areaOps`).
+      // is now stored only as exact vector operations (`areaOps`). Also seed the manual /
+      // answer rule-out lists for boards saved before those fields existed.
       migrate: (persisted) => {
         const state = persisted as { board?: Record<string, unknown> } & Record<string, unknown>;
         if (!state || typeof state !== "object" || !state.board || typeof state.board !== "object") return persisted;
         const { areaMask: _legacyAreaMask, ...board } = state.board;
+        let autoRuledOut = board.autoRuledOut;
+        if (!Array.isArray(autoRuledOut)) {
+          const stations = Array.isArray(board.stations) ? (board.stations as Array<{ id?: unknown }>) : [];
+          let mask: Uint8Array | null = null;
+          try {
+            mask = typeof board.mask === "string" ? decodeMask(board.mask) : null;
+          } catch {
+            mask = null;
+          }
+          autoRuledOut =
+            mask && mask.length === stations.length
+              ? stations.filter((s, i) => mask![i] === 0 && typeof s?.id === "string").map((s) => s.id as string)
+              : [];
+        }
         return {
           ...state,
-          board: { ...board, areaOps: Array.isArray(board.areaOps) ? board.areaOps : [] },
+          board: {
+            ...board,
+            areaOps: Array.isArray(board.areaOps) ? board.areaOps : [],
+            manualRuledOut: Array.isArray(board.manualRuledOut) ? board.manualRuledOut : [],
+            autoRuledOut,
+          },
         };
       },
       storage: createJSONStorage(() => (typeof window !== "undefined" && window.localStorage ? window.localStorage : fallbackStorage)),

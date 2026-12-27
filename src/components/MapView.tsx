@@ -8,7 +8,7 @@ import { SIZE_META, decodeMask, formatCoord, formatDistanceMeters } from "../lib
 import { nearestStation, stationEmoji } from "../lib/external";
 import { renderOrganicBoard, type Ring } from "../lib/organic";
 import { ordinal } from "../data/questions";
-import type { Mode } from "../types";
+import type { AreaOp, Mode } from "../types";
 
 const ADMIN_COLORS = ["#ff7a2f", "#2f6bff", "#0f9d82", "#a44cff", "#d18b00", "#e6457a", "#0095c7", "#5f8f00", "#c45a12", "#5540c7", "#1a8a5e", "#b9366a"];
 function adminColor(i: number): string {
@@ -87,6 +87,17 @@ export default function MapView() {
       }),
     [board.mask, board.stations, config.center.lat, config.center.lng, config.radiusKm, config.boundary, hasBoundary, board.bounds, zoneRadiusM],
   );
+  // Manually ruled-out stations also rule out their circular hiding zone: draw each such
+  // zone as an inverse radar op (subtract the disc from the possible area).
+  const manualZoneOps = useMemo<AreaOp[]>(() => {
+    const ids = new Set(board.manualRuledOut ?? []);
+    if (!ids.size) return [];
+    return board.stations
+      .filter((st) => ids.has(st.id))
+      .map((st) => ({ kind: "radar", center: { lat: st.lat, lng: st.lng }, radiusM: zoneRadiusM, keepInside: false }));
+  }, [board.manualRuledOut, board.stations, zoneRadiusM]);
+  const allAreaOps = useMemo(() => [...(board.areaOps ?? []), ...manualZoneOps], [board.areaOps, manualZoneOps]);
+  const canManuallyRule = role === "seeker" && phase === "seeking";
   const remainingPct = board.total > 0 ? (board.remaining / board.total) * 100 : 0;
   const showHider = role === "hider" || phase === "ended";
   // Seekers play on the plain map (stations as dots, board outlined) without zone highlights
@@ -302,7 +313,7 @@ export default function MapView() {
       ctx.setTransform(1, 0, 0, 1, 0, 0);
       ctx.clearRect(0, 0, pw, ph);
 
-      const ops = board.areaOps ?? [];
+      const ops = allAreaOps;
       if (!ops.length) return;
 
       const project = (lat: number, lng: number) => map.latLngToContainerPoint([lat, lng]);
@@ -514,7 +525,7 @@ export default function MapView() {
       map.off("move zoom zoomend moveend viewreset resize", schedule);
     };
   }, [
-    board.areaOps,
+    allAreaOps,
     config.center.lat,
     config.center.lng,
     config.radiusKm,
@@ -575,24 +586,43 @@ export default function MapView() {
     }
   }, [seeker.lat, seeker.lng]);
 
-  // Station dots stay on the map; cut station zones appear dimmed instead of the station vanishing.
+  // Station dots stay on the map; ruled-out stations appear dimmed instead of vanishing.
+  // In the seeker view clicking a station toggles "we ruled this out": the station is
+  // eliminated and its circular hiding zone is greyed out as impossible area.
   useEffect(() => {
     const group = stationGroupRef.current;
     if (!group) return;
     group.clearLayers();
     const mask = decodeMask(board.mask);
+    const manual = new Set(board.manualRuledOut ?? []);
+    const auto = new Set(board.autoRuledOut ?? []);
+    const canMark = role === "seeker" && phase === "seeking";
     board.stations.forEach((st, i) => {
       if (mask[i] !== 1) {
-        L.circleMarker([st.lat, st.lng], {
+        const manualZone = manual.has(st.id);
+        const autoOut = auto.has(st.id);
+        const tip = canMark
+          ? manualZone
+            ? `${stationEmoji(st.kind)} ${st.name} · zone ruled out — click to restore${autoOut ? " (station still ruled out by an answer)" : ""}`
+            : `${stationEmoji(st.kind)} ${st.name} · station ruled out — click to rule out its hiding zone`
+          : `${stationEmoji(st.kind)} ${st.name} · ruled out`;
+        const marker = L.circleMarker([st.lat, st.lng], {
           pane: "stationPane",
-          radius: 3,
-          color: "#121826",
-          weight: 1,
-          opacity: 0.4,
-          fillColor: "#fffdf8",
-          fillOpacity: 0.45,
-          interactive: false,
-        }).addTo(group);
+          radius: manualZone ? 4 : 3,
+          color: manualZone ? "#7c2d12" : "#121826",
+          weight: manualZone ? 1.5 : 1,
+          opacity: manualZone ? 0.9 : 0.4,
+          fillColor: manualZone ? "#9ca3af" : "#fffdf8",
+          fillOpacity: manualZone ? 0.9 : 0.45,
+          dashArray: manualZone ? "2 2" : undefined,
+        });
+        marker.bindTooltip(tip, { direction: "top", offset: [0, -5], className: "poi-tooltip", opacity: 1 });
+        marker.on("click", (ev: L.LeafletMouseEvent) => {
+          L.DomEvent.stopPropagation(ev);
+          const stState = useGame.getState();
+          if (stState.role === "seeker" && stState.phase === "seeking") stState.toggleStationRuledOut(st.id);
+        });
+        marker.addTo(group);
         return;
       }
       const marker = L.circleMarker([st.lat, st.lng], {
@@ -603,18 +633,25 @@ export default function MapView() {
         fillColor: "#ffd05a",
         fillOpacity: 1,
       });
-      marker.bindTooltip(`${stationEmoji(st.kind)} ${st.name}`, { direction: "top", offset: [0, -5], className: "poi-tooltip", opacity: 1 });
+      marker.bindTooltip(`${stationEmoji(st.kind)} ${st.name}${canMark ? " · click to rule out" : ""}`, {
+        direction: "top",
+        offset: [0, -5],
+        className: "poi-tooltip",
+        opacity: 1,
+      });
       marker.on("click", (ev: L.LeafletMouseEvent) => {
         L.DomEvent.stopPropagation(ev);
         const stState = useGame.getState();
         if (stState.role === "hider" && stState.phase !== "ended") {
           stState.setHider({ lat: st.lat, lng: st.lng });
           stState.setPickMode(null);
+        } else if (stState.role === "seeker" && stState.phase === "seeking") {
+          stState.toggleStationRuledOut(st.id);
         }
       });
       marker.addTo(group);
     });
-  }, [board.mask, board.stations]);
+  }, [board.mask, board.stations, board.manualRuledOut, board.autoRuledOut, role, phase]);
 
   // Hider marker + hideout zone
   useEffect(() => {
@@ -789,6 +826,11 @@ export default function MapView() {
         <span>
           <i className="legend-dot station" /> Station
         </span>
+        {canManuallyRule && (
+          <span>
+            <i className="legend-dot ruled" /> Ruled out · click
+          </span>
+        )}
         {mapPreview?.kind === "poi" && (
           <span>
             <i className="legend-dot poi" /> POI

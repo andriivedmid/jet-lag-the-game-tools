@@ -5045,6 +5045,11 @@ h1 {
 .legend-dot.station {
   background: var(--gold);
 }
+.legend-dot.ruled {
+  background: #9ca3af;
+  border-style: dashed;
+  border-color: #7c2d12;
+}
 .legend-dot.poi {
   background: var(--coral);
 }

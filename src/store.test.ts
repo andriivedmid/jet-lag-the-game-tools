@@ -214,6 +214,67 @@ describe("new game", () => {
   });
 });
 
+describe("manually ruling stations out", () => {
+  it("toggles a station out and back, updating the station mask and remaining count", () => {
+    start();
+    const state = useGame.getState();
+    expect(state.board!.manualRuledOut).toEqual([]);
+    expect(state.board!.autoRuledOut).toEqual([]);
+    const idx = state.board!.stations.findIndex((s) => s.id === "node/2");
+
+    state.toggleStationRuledOut("node/2");
+    let s = useGame.getState();
+    expect(decodeMask(s.board!.mask)[idx]).toBe(0);
+    expect(s.board!.remaining).toBe(5);
+    expect(s.board!.manualRuledOut).toEqual(["node/2"]);
+    expect(s.board!.autoRuledOut).toEqual([]);
+
+    s.toggleStationRuledOut("node/2");
+    s = useGame.getState();
+    expect(decodeMask(s.board!.mask)[idx]).toBe(1);
+    expect(s.board!.remaining).toBe(6);
+    expect(s.board!.manualRuledOut).toEqual([]);
+  });
+
+  it("only lets the active seeker toggle stations during the seeking phase", () => {
+    start();
+    useGame.getState().setRole("hider");
+    useGame.getState().toggleStationRuledOut("node/2");
+    expect(useGame.getState().board!.manualRuledOut).toEqual([]);
+    useGame.getState().setRole("seeker");
+    useGame.getState().toggleStationRuledOut("node/2");
+    expect(useGame.getState().board!.manualRuledOut).toEqual(["node/2"]);
+  });
+
+  it("can also mark an answer-eliminated station's hiding zone, but restoring keeps the station ruled out", async () => {
+    start();
+    await askAndAnswer(def("standard", "small", "radar", "1 mi"));
+    useGame.getState().setRole("seeker");
+    let s = useGame.getState();
+    const autoIds = s.board!.autoRuledOut!;
+    expect(autoIds.length).toBeGreaterThan(0);
+    const target = autoIds[0];
+    const idx = s.board!.stations.findIndex((st) => st.id === target);
+    const remaining = s.board!.remaining;
+    expect(decodeMask(s.board!.mask)[idx]).toBe(0);
+
+    // Manually ruling out the zone of an already answer-eliminated station does not subtract twice.
+    s.toggleStationRuledOut(target);
+    s = useGame.getState();
+    expect(s.board!.manualRuledOut).toContain(target);
+    expect(s.board!.remaining).toBe(remaining);
+    expect(decodeMask(s.board!.mask)[idx]).toBe(0);
+
+    // Undoing the manual zone exclusion keeps the answer-eliminated station ruled out.
+    s.toggleStationRuledOut(target);
+    s = useGame.getState();
+    expect(s.board!.manualRuledOut).not.toContain(target);
+    expect(s.board!.autoRuledOut).toContain(target);
+    expect(s.board!.remaining).toBe(remaining);
+    expect(decodeMask(s.board!.mask)[idx]).toBe(0);
+  });
+});
+
 describe("radar answers, stations and draws", () => {
   it("records the exact area rule for radar separately from station hiding zones", async () => {
     start();
