@@ -191,6 +191,16 @@ export type AreaOp =
   /** Distance buffer: all points within `radiusM` of any path segment or point (or outside it). */
   | { kind: "buffer"; paths: LatLng[][]; points: LatLng[]; radiusM: number; keepInside: boolean };
 
+/** A colored map region showing where one possible answer option would be true. */
+export interface PreviewArea {
+  /** Option label, matching the "Possible answers" preview. */
+  option: string;
+  color: string;
+  /** Area rules intersected to form this region (same semantics as the impossible-area ops). */
+  ops: AreaOp[];
+  opacity?: number;
+}
+
 export interface AnswerComputation {
   answer: string;
   label: string;

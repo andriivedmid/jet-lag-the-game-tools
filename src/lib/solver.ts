@@ -188,16 +188,25 @@ function nullArea(detail: string): AnswerComputation {
 }
 
 /** Convert admin/landmass boundary rings into the polygon-set format used by AreaOp. */
-function boundaryToPolygons(rings: Array<{ outer: LatLng[]; holes: LatLng[][] }>): LatLng[][][] {
+export function boundaryToPolygons(rings: Array<{ outer: LatLng[]; holes: LatLng[][] }>): LatLng[][][] {
   return rings.map((r) => [r.outer, ...r.holes]);
 }
 
+/** Weather "equal" tolerance for each metric (same threshold used by scoring and previews). */
+export function weatherTolerance(metric: WeatherKey): number {
+  return metric === "temperature" ? 0.05 : metric === "wind" ? 0.2 : metric === "air" ? 1 : 0.5;
+}
+
 /**
- * Contour loops of a bilinear weather field (higher/lower than a threshold), sampled on a
- * fine grid inside the weather table and traced with marching squares. The loops are
- * stored in the exact polygon op and filled even-odd, so the overlay stays vector-crisp.
+ * Contour loops of a bilinear weather field region, sampled on a fine grid inside the
+ * weather table and traced with marching squares. The loops are stored in the exact
+ * polygon op and filled even-odd, so the overlay stays vector-crisp.
  */
-function weatherRegionLoops(table: WeatherTable, metric: WeatherKey, threshold: number, higher: boolean): LatLng[][] {
+export function weatherContourLoops(
+  table: WeatherTable,
+  metric: WeatherKey,
+  insideValue: (value: number) => boolean,
+): LatLng[][] {
   const k = table.k;
   if (!Number.isFinite(k) || k < 2) return [];
   const sub = 16;
@@ -210,7 +219,7 @@ function weatherRegionLoops(table: WeatherTable, metric: WeatherKey, threshold: 
     for (let c = 0; c < n; c++) {
       const lng = west + ((east - west) * c) / (n - 1);
       const v = sampleWeather(table, lat, lng, metric);
-      const ok = Number.isFinite(v) && (higher ? v > threshold : v < threshold);
+      const ok = Number.isFinite(v) && insideValue(v);
       if (ok) inside[(r + 1) * m + (c + 1)] = 1;
     }
   }
@@ -783,7 +792,7 @@ export async function computeAnswer(
     if (!Number.isFinite(vH) || !Number.isFinite(vS)) {
       throw new Error("Live weather data is unavailable for this area right now.");
     }
-    const tol = metric === "temperature" ? 0.05 : metric === "wind" ? 0.2 : metric === "air" ? 1 : 0.5;
+    const tol = weatherTolerance(metric);
     const diff = vH - vS;
     const answer = diff > tol ? "higher" : diff < -tol ? "lower" : "equal";
     const label = answer === "higher" ? "Higher" : answer === "lower" ? "Lower" : "Equal";
@@ -795,7 +804,7 @@ export async function computeAnswer(
       const d = v - vS;
       return answer === "higher" ? d > tol : d < -tol;
     };
-    const loops = answer === "equal" ? [] : weatherRegionLoops(table, metric, answer === "higher" ? vS + tol : vS - tol, answer === "higher");
+    const loops = answer === "equal" ? [] : weatherContourLoops(table, metric, (v) => (answer === "higher" ? v > vS + tol : v < vS - tol));
     return {
       answer,
       label,

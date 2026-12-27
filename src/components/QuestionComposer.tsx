@@ -25,7 +25,8 @@ import {
   type PoiResult,
   type PoiSearchOptions,
 } from "../lib/external";
-import type { AdminArea, AdminDivisionPreview, QuestionDef } from "../types";
+import type { AdminArea, AdminDivisionPreview, PreviewArea, QuestionDef } from "../types";
+import { computePreviewAreas } from "../lib/previewAreas";
 import type { BoundaryRing } from "../lib/boundary";
 import { formatCoord, formatDistanceMeters, haversineMeters } from "../lib/geo";
 import { pendingUsesManualInput, rewardPreviewLines } from "../lib/solver";
@@ -68,6 +69,7 @@ export default function QuestionComposer({ def }: { def: QuestionDef }) {
     ringsById: Record<string, BoundaryRing[]> | null;
   }>({ loading: false, error: null, ringsById: null });
   const [adminRetry, setAdminRetry] = useState(0);
+  const [answerAreas, setAnswerAreas] = useState<PreviewArea[]>([]);
 
   const prevAnchor = lastQuestionAt ?? config.seekerStart;
   const traveledM = haversineMeters(seeker, prevAnchor);
@@ -87,6 +89,26 @@ export default function QuestionComposer({ def }: { def: QuestionDef }) {
   }, [def.custom, customDistance, config.units]);
 
   const pending = useMemo(() => buildPending(def, baseState, custom ? { meters: custom.meters, label: custom.label } : undefined), [def, baseState, custom]);
+
+  // Compute the map region where each possible answer option would be true (e.g. wind
+  // speed Higher/Lower/Equal contours, matching Voronoi/polygon regions, buffers).
+  useEffect(() => {
+    let cancelled = false;
+    setAnswerAreas([]);
+    if (!isAutoComputableKind(pending.kind, !!pending.params.poiKey)) return;
+    computePreviewAreas(pending, { bounds: board.bounds, seeker, stations: board.stations })
+      .then((areas) => {
+        if (!cancelled) setAnswerAreas(areas);
+      })
+      .catch(() => {
+        if (!cancelled) setAnswerAreas([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [pending, board.bounds, board.stations, seeker]);
+
+  const areaColors = useMemo(() => Object.fromEntries(answerAreas.map((a) => [a.option, a.color])), [answerAreas]);
 
   const adminRank = def.kind === "admin-match" ? def.adminRank ?? 0 : 0;
   const adminSeekerArea = useMemo(
@@ -309,12 +331,13 @@ export default function QuestionComposer({ def }: { def: QuestionDef }) {
 
   const retryAdmin = () => setAdminRetry((t) => t + 1);
 
-  // Map previews
+  // Map previews (markers/circles/divisions + colored answer-area regions)
   useEffect(() => {
+    const areas = answerAreas.length ? answerAreas : undefined;
     if (def.kind === "radar" && pending.params.radiusM) {
-      setMapPreview({ kind: "radar", center: seeker, radiusM: pending.params.radiusM });
+      setMapPreview({ kind: "radar", center: seeker, radiusM: pending.params.radiusM, answerAreas: areas });
     } else if (def.kind === "thermometer") {
-      setMapPreview({ kind: "thermo", from: prevAnchor, to: seeker });
+      setMapPreview({ kind: "thermo", from: prevAnchor, to: seeker, answerAreas: areas });
     } else if (needPoi && poiState.result) {
       const cos = Math.cos((seeker.lat * Math.PI) / 180);
       const sorted = [...poiState.result.features].sort((a, b) => {
@@ -322,16 +345,19 @@ export default function QuestionComposer({ def }: { def: QuestionDef }) {
         const db = ((b.lng - seeker.lng) * cos) ** 2 + (b.lat - seeker.lat) ** 2;
         return da - db;
       });
-      setMapPreview({ kind: "poi", pois: sorted.slice(0, 320), poisTruncated: poiState.result.truncated });
+      setMapPreview({ kind: "poi", pois: sorted.slice(0, 320), poisTruncated: poiState.result.truncated, answerAreas: areas });
     } else if (def.kind === "tentacle" && pending.params.radiusM) {
-      setMapPreview({ kind: "radar", center: seeker, radiusM: pending.params.radiusM });
+      setMapPreview({ kind: "radar", center: seeker, radiusM: pending.params.radiusM, answerAreas: areas });
     } else if (def.kind === "admin-match") {
       // Kept on the map while the question is pending; store clears it when answered/vetoed.
-      setMapPreview(adminPreview);
+      if (adminPreview) setMapPreview({ ...adminPreview, answerAreas: areas });
+      else setMapPreview(areas ? { kind: "answer-areas", answerAreas: areas } : null);
+    } else if (areas) {
+      setMapPreview({ kind: "answer-areas", answerAreas: areas });
     } else {
       setMapPreview(null);
     }
-  }, [def.kind, pending.params.radiusM, seeker, prevAnchor, needPoi, poiState.result, setMapPreview, adminPreview]);
+  }, [def.kind, pending.params.radiusM, seeker, prevAnchor, needPoi, poiState.result, setMapPreview, adminPreview, answerAreas]);
 
   // Leaving the composer normally clears the division highlight; keep it only when the
   // admin question was actually asked (its pending card stays on screen until answered).
@@ -420,7 +446,7 @@ export default function QuestionComposer({ def }: { def: QuestionDef }) {
           ))}
         </div>
         {def.description && <p className="photo-desc">{def.description}</p>}
-        <AnswerOptions pending={pending} adminSeekerName={adminSeekerArea?.name ?? null} />
+        <AnswerOptions pending={pending} adminSeekerName={adminSeekerArea?.name ?? null} areaColors={areaColors} />
       </div>
 
       {def.kind === "radar" && def.custom && (

@@ -314,7 +314,8 @@ export default function MapView() {
       ctx.clearRect(0, 0, pw, ph);
 
       const ops = allAreaOps;
-      if (!ops.length) return;
+      const previewAreas = mapPreview?.answerAreas ?? [];
+      if (!ops.length && !previewAreas.length) return;
 
       const project = (lat: number, lng: number) => map.latLngToContainerPoint([lat, lng]);
       const boardPath = new Path2D();
@@ -345,12 +346,6 @@ export default function MapView() {
       const octx = overlayCanvas.getContext("2d");
       const sctx = shapeCanvas.getContext("2d");
       if (!mctx || !octx || !sctx) return;
-      mctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      octx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      mctx.globalCompositeOperation = "source-over";
-      mctx.clearRect(0, 0, size.x, size.y);
-      mctx.fillStyle = "#fff";
-      mctx.fill(boardPath, "evenodd");
 
       const fullRect = () => {
         const p = new Path2D();
@@ -391,128 +386,168 @@ export default function MapView() {
         return Math.abs(y1 - y0) / (d * 111195);
       };
 
-      for (const op of ops) {
-        if (op.kind === "radar") {
-          const { c, rx, ry } = ellipseFor(op.center, op.radiusM);
-          const shape = new Path2D();
-          if (op.keepInside) {
-            shape.ellipse(c.x, c.y, rx, ry, 0, 0, Math.PI * 2);
-          } else {
-            shape.rect(-10, -10, size.x + 20, size.y + 20);
-            shape.ellipse(c.x, c.y, rx, ry, 0, 0, Math.PI * 2);
-          }
-          mctx.globalCompositeOperation = "destination-in";
-          mctx.fillStyle = "#fff";
-          mctx.fill(shape, op.keepInside ? "nonzero" : "evenodd");
-        } else if (op.kind === "thermometer") {
-          const a = project(op.from.lat, op.from.lng);
-          const b = project(op.to.lat, op.to.lng);
-          const dx = b.x - a.x;
-          const dy = b.y - a.y;
-          const len = Math.hypot(dx, dy);
-          if (len < 1e-6) {
-            if (!op.keepHotter) mctx.clearRect(0, 0, size.x, size.y);
-            continue;
-          }
-          const nx = dx / len;
-          const ny = dy / len;
-          const mx = (a.x + b.x) / 2;
-          const my = (a.y + b.y) / 2;
-          const B = (size.x + size.y) * 4;
-          const sign = op.keepHotter ? 1 : -1;
-          const px = -ny;
-          const py = nx;
-          const half = new Path2D();
-          half.moveTo(mx + px * B, my + py * B);
-          half.lineTo(mx - px * B, my - py * B);
-          half.lineTo(mx - px * B + nx * sign * B, my - py * B + ny * sign * B);
-          half.lineTo(mx + px * B + nx * sign * B, my + py * B + ny * sign * B);
-          half.closePath();
-          mctx.globalCompositeOperation = "destination-in";
-          mctx.fillStyle = "#fff";
-          mctx.fill(half);
-        } else if (op.kind === "coord") {
-          const band = new Path2D();
-          if (op.axis === "lat") {
-            const yA = project(op.floor, 0).y;
-            const yB = project(op.floor + 1, 0).y;
-            band.rect(-10, Math.min(yA, yB), size.x + 20, Math.abs(yB - yA));
-          } else {
-            const xA = project(0, op.floor).x;
-            const xB = project(0, op.floor + 1).x;
-            band.rect(Math.min(xA, xB), -10, Math.abs(xB - xA), size.y + 20);
-          }
-          mctx.globalCompositeOperation = "destination-in";
-          mctx.fillStyle = "#fff";
-          if (op.same) {
-            mctx.fill(band);
-          } else {
-            const p = fullRect();
-            p.addPath(band);
-            mctx.fill(p, "evenodd");
-          }
-        } else if (op.kind === "polygons") {
-          applyShapeLayer((s) => {
-            for (const poly of op.polygons) {
-              if (!poly.length) continue;
-              const path = new Path2D();
-              for (const ring of poly) {
-                if (!ring.length) continue;
-                const first = project(ring[0].lat, ring[0].lng);
-                path.moveTo(first.x, first.y);
-                for (let i = 1; i < ring.length; i++) {
-                  const q = project(ring[i].lat, ring[i].lng);
-                  path.lineTo(q.x, q.y);
-                }
-                path.closePath();
-              }
-              s.fill(path, "evenodd");
-            }
-          }, op.keepInside);
-        } else if (op.kind === "buffer") {
-          if (!Number.isFinite(op.radiusM) || op.radiusM < 0) continue;
-          applyShapeLayer((s) => {
-            const circle = (lat: number, lng: number, radiusPx: number) => {
-              const p = project(lat, lng);
-              s.beginPath();
-              s.arc(p.x, p.y, radiusPx, 0, Math.PI * 2);
-              s.fill();
-            };
-            for (const pt of op.points) circle(pt.lat, pt.lng, Math.max(0.35, op.radiusM * pixelsPerMeterAt(pt.lat)));
-            for (const path of op.paths) {
-              if (!path.length) continue;
-              const radiusPx = Math.max(0.35, op.radiusM * pixelsPerMeterAt(path[0].lat));
-              if (path.length === 1) {
-                circle(path[0].lat, path[0].lng, radiusPx);
-                continue;
-              }
-              s.lineWidth = radiusPx * 2;
-              const p = new Path2D();
-              const first = project(path[0].lat, path[0].lng);
-              p.moveTo(first.x, first.y);
-              for (let i = 1; i < path.length; i++) {
-                const q = project(path[i].lat, path[i].lng);
-                p.lineTo(q.x, q.y);
-              }
-              s.stroke(p);
-            }
-          }, op.keepInside);
-        }
+      // Build the keep mask (white = region) for an intersection of area operations.
+      const applyOpsToMask = (opsToApply: AreaOp[]) => {
+        mctx.save();
+        mctx.setTransform(1, 0, 0, 1, 0, 0);
         mctx.globalCompositeOperation = "source-over";
+        mctx.globalAlpha = 1;
+        mctx.clearRect(0, 0, pw, ph);
+        mctx.restore();
+        mctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        mctx.globalCompositeOperation = "source-over";
+        mctx.fillStyle = "#fff";
+        mctx.fill(boardPath, "evenodd");
+
+        for (const op of opsToApply) {
+          if (op.kind === "radar") {
+            const { c, rx, ry } = ellipseFor(op.center, op.radiusM);
+            const shape = new Path2D();
+            if (op.keepInside) {
+              shape.ellipse(c.x, c.y, rx, ry, 0, 0, Math.PI * 2);
+            } else {
+              shape.rect(-10, -10, size.x + 20, size.y + 20);
+              shape.ellipse(c.x, c.y, rx, ry, 0, 0, Math.PI * 2);
+            }
+            mctx.globalCompositeOperation = "destination-in";
+            mctx.fillStyle = "#fff";
+            mctx.fill(shape, op.keepInside ? "nonzero" : "evenodd");
+          } else if (op.kind === "thermometer") {
+            const a = project(op.from.lat, op.from.lng);
+            const b = project(op.to.lat, op.to.lng);
+            const dx = b.x - a.x;
+            const dy = b.y - a.y;
+            const len = Math.hypot(dx, dy);
+            if (len < 1e-6) {
+              if (!op.keepHotter) mctx.clearRect(0, 0, size.x, size.y);
+              continue;
+            }
+            const nx = dx / len;
+            const ny = dy / len;
+            const mx = (a.x + b.x) / 2;
+            const my = (a.y + b.y) / 2;
+            const B = (size.x + size.y) * 4;
+            const sign = op.keepHotter ? 1 : -1;
+            const px = -ny;
+            const py = nx;
+            const half = new Path2D();
+            half.moveTo(mx + px * B, my + py * B);
+            half.lineTo(mx - px * B, my - py * B);
+            half.lineTo(mx - px * B + nx * sign * B, my - py * B + ny * sign * B);
+            half.lineTo(mx + px * B + nx * sign * B, my + py * B + ny * sign * B);
+            half.closePath();
+            mctx.globalCompositeOperation = "destination-in";
+            mctx.fillStyle = "#fff";
+            mctx.fill(half);
+          } else if (op.kind === "coord") {
+            const band = new Path2D();
+            if (op.axis === "lat") {
+              const yA = project(op.floor, 0).y;
+              const yB = project(op.floor + 1, 0).y;
+              band.rect(-10, Math.min(yA, yB), size.x + 20, Math.abs(yB - yA));
+            } else {
+              const xA = project(0, op.floor).x;
+              const xB = project(0, op.floor + 1).x;
+              band.rect(Math.min(xA, xB), -10, Math.abs(xB - xA), size.y + 20);
+            }
+            mctx.globalCompositeOperation = "destination-in";
+            mctx.fillStyle = "#fff";
+            if (op.same) {
+              mctx.fill(band);
+            } else {
+              const p = fullRect();
+              p.addPath(band);
+              mctx.fill(p, "evenodd");
+            }
+          } else if (op.kind === "polygons") {
+            applyShapeLayer((s) => {
+              for (const poly of op.polygons) {
+                if (!poly.length) continue;
+                const path = new Path2D();
+                for (const ring of poly) {
+                  if (!ring.length) continue;
+                  const first = project(ring[0].lat, ring[0].lng);
+                  path.moveTo(first.x, first.y);
+                  for (let i = 1; i < ring.length; i++) {
+                    const q = project(ring[i].lat, ring[i].lng);
+                    path.lineTo(q.x, q.y);
+                  }
+                  path.closePath();
+                }
+                s.fill(path, "evenodd");
+              }
+            }, op.keepInside);
+          } else if (op.kind === "buffer") {
+            if (!Number.isFinite(op.radiusM) || op.radiusM < 0) continue;
+            applyShapeLayer((s) => {
+              const circle = (lat: number, lng: number, radiusPx: number) => {
+                const p = project(lat, lng);
+                s.beginPath();
+                s.arc(p.x, p.y, radiusPx, 0, Math.PI * 2);
+                s.fill();
+              };
+              for (const pt of op.points) circle(pt.lat, pt.lng, Math.max(0.35, op.radiusM * pixelsPerMeterAt(pt.lat)));
+              for (const path of op.paths) {
+                if (!path.length) continue;
+                const radiusPx = Math.max(0.35, op.radiusM * pixelsPerMeterAt(path[0].lat));
+                if (path.length === 1) {
+                  circle(path[0].lat, path[0].lng, radiusPx);
+                  continue;
+                }
+                s.lineWidth = radiusPx * 2;
+                const p = new Path2D();
+                const first = project(path[0].lat, path[0].lng);
+                p.moveTo(first.x, first.y);
+                for (let i = 1; i < path.length; i++) {
+                  const q = project(path[i].lat, path[i].lng);
+                  p.lineTo(q.x, q.y);
+                }
+                s.stroke(p);
+              }
+            }, op.keepInside);
+          }
+          mctx.globalCompositeOperation = "source-over";
+        }
+      };
+
+      // Permanent impossible area ruled out by answered questions (grey).
+      if (ops.length) {
+        applyOpsToMask(ops);
+        octx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        octx.globalCompositeOperation = "source-over";
+        octx.clearRect(0, 0, size.x, size.y);
+        octx.fillStyle = "#6b7280";
+        octx.fill(boardPath, "evenodd");
+        octx.globalCompositeOperation = "destination-out";
+        octx.drawImage(maskCanvas, 0, 0, size.x, size.y);
+        octx.globalCompositeOperation = "source-over";
+
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.globalAlpha = 0.36;
+        ctx.drawImage(overlayCanvas, 0, 0);
+        ctx.globalAlpha = 1;
       }
 
-      octx.globalCompositeOperation = "source-over";
-      octx.clearRect(0, 0, size.x, size.y);
-      octx.fillStyle = "#6b7280";
-      octx.fill(boardPath, "evenodd");
-      octx.globalCompositeOperation = "destination-out";
-      octx.drawImage(maskCanvas, 0, 0, size.x, size.y);
-      octx.globalCompositeOperation = "source-over";
+      // Colored preview regions showing where each possible answer option would be true.
+      for (const area of previewAreas) {
+        if (!area.ops.length) continue;
+        applyOpsToMask(area.ops);
+        octx.save();
+        octx.setTransform(1, 0, 0, 1, 0, 0);
+        octx.globalCompositeOperation = "source-over";
+        octx.clearRect(0, 0, pw, ph);
+        octx.fillStyle = area.color;
+        octx.fillRect(0, 0, pw, ph);
+        octx.globalCompositeOperation = "destination-in";
+        octx.drawImage(maskCanvas, 0, 0);
+        octx.globalCompositeOperation = "source-over";
+        octx.restore();
 
-      ctx.setTransform(1, 0, 0, 1, 0, 0);
-      ctx.globalAlpha = 0.36;
-      ctx.drawImage(overlayCanvas, 0, 0);
-      ctx.globalAlpha = 1;
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.globalAlpha = area.opacity ?? 0.24;
+        ctx.drawImage(overlayCanvas, 0, 0);
+        ctx.globalAlpha = 1;
+      }
     };
 
     const schedule = () => {
@@ -526,6 +561,7 @@ export default function MapView() {
     };
   }, [
     allAreaOps,
+    mapPreview?.answerAreas,
     config.center.lat,
     config.center.lng,
     config.radiusKm,
@@ -830,6 +866,16 @@ export default function MapView() {
           <span>
             <i className="legend-dot ruled" /> Ruled out · click
           </span>
+        )}
+        {mapPreview?.answerAreas && mapPreview.answerAreas.length > 0 && (
+          <>
+            <span className="admin-legend-head">Answer areas</span>
+            {mapPreview.answerAreas.map((a, i) => (
+              <span key={`${a.option}-${i}`}>
+                <i className="legend-swatch" style={{ background: a.color }} /> {a.option}
+              </span>
+            ))}
+          </>
         )}
         {mapPreview?.kind === "poi" && (
           <span>

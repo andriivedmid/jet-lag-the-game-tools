@@ -2644,9 +2644,27 @@ h1 {
   padding-left: 8px;
 }
 .answer-option strong {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   font-size: 12px;
   font-weight: 700;
   color: var(--ink);
+}
+.answer-option-swatch {
+  width: 11px;
+  height: 11px;
+  border-radius: 3px;
+  border: 1px solid rgba(18, 24, 38, 0.55);
+  display: inline-block;
+  flex: none;
+}
+.answer-options-foot {
+  display: block;
+  margin-top: 8px;
+  font-size: 10px;
+  line-height: 1.3;
+  color: var(--muted);
 }
 .answer-option span {
   font-size: 10.5px;
@@ -5113,6 +5131,15 @@ h1 {
 }
 .legend-dot.poi {
   background: var(--coral);
+}
+.legend-swatch {
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+  border: 1px solid var(--ink);
+  opacity: 0.78;
+  display: inline-block;
+  flex: none;
 }
 .q-flag.admin {
   background: var(--teal-soft);

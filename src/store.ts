@@ -16,6 +16,7 @@ import type {
   PendingQuestion,
   Phase,
   PoiFeature,
+  PreviewArea,
   QuestionRecord,
   Role,
   RoundResult,
@@ -74,7 +75,7 @@ export interface BoardState {
 }
 
 export interface MapPreview {
-  kind: "radar" | "thermo" | "poi" | "admin";
+  kind: "radar" | "thermo" | "poi" | "admin" | "answer-areas";
   center?: LatLng;
   radiusM?: number;
   from?: LatLng;
@@ -83,6 +84,8 @@ export interface MapPreview {
   poisTruncated?: boolean;
   adminRank?: number;
   divisions?: AdminDivisionPreview[];
+  /** Colored regions showing where each possible hider answer is true. */
+  answerAreas?: PreviewArea[];
 }
 
 export interface Flags {

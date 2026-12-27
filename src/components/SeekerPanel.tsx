@@ -326,6 +326,11 @@ function PendingSeekerCard({
   onSwitch: () => void;
 }) {
   const canAuto = isAutoComputableKind(pending.kind, !!pending.params.poiKey);
+  const mapPreview = useGame((s) => s.mapPreview);
+  const areaColors = useMemo(
+    () => Object.fromEntries((mapPreview?.answerAreas ?? []).map((a) => [a.option, a.color])),
+    [mapPreview?.answerAreas],
+  );
   return (
     <div className="pending-card seeker-pending">
       <div className="pending-top">
@@ -343,7 +348,7 @@ function PendingSeekerCard({
           <p className="prompt-text">“{pending.prompt}”</p>
         </div>
       </div>
-      <AnswerOptions pending={pending} />
+      <AnswerOptions pending={pending} areaColors={areaColors} />
       <div className="pending-waiting">
         <div className="typing-dots">
           <span />
