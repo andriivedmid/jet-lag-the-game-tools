@@ -862,6 +862,19 @@ h1 {
   font-size: 10.5px;
   color: var(--muted);
 }
+.board-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+  flex: none;
+}
+.board-actions .chip-btn {
+  justify-content: center;
+}
+.board-actions .city-boundary-btn {
+  background: var(--lime);
+}
 .size-grid {
   display: grid;
   grid-template-columns: repeat(3, 1fr);

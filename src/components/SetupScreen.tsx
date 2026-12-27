@@ -20,7 +20,7 @@ import {
 } from "lucide-react";
 import { useGame } from "../store";
 import type { GameConfig, GameSize, LatLng, Mode, TransitKind, TransitStation, Units } from "../types";
-import { PLACE_PRESETS } from "../data/presets";
+import { PLACE_PRESETS, type PlacePreset } from "../data/presets";
 import { TRANSIT_FILTERS, activeStationsForTypes, normalizeTransitTypes } from "../data/transit";
 import {
   SIZE_META,
@@ -47,7 +47,22 @@ import SetupMap, { type SetupTarget } from "./SetupMap";
 import Logo from "./Logo";
 
 function initialConfig(prev: GameConfig | null): GameConfig {
-  if (prev) return { ...prev, transitTypes: normalizeTransitTypes(prev.transitTypes) };
+  if (prev) {
+    const wasCity = !!prev.boundary?.length;
+    // The default playing area is always a circle; a previous city board becomes a circle
+    // around the same place, with "Use city boundary" available to switch back.
+    return {
+      ...prev,
+      transitTypes: normalizeTransitTypes(prev.transitTypes),
+      boundary: undefined,
+      boundaryName: undefined,
+      boundaryOsmId: undefined,
+      boundaryBounds: undefined,
+      boundaryAreaSqMi: undefined,
+      autoSize: false,
+      radiusKm: wasCity ? SIZE_META[prev.size].defaultRadiusKm : prev.radiusKm,
+    };
+  }
   const first = PLACE_PRESETS[0];
   const center = { lat: first.lat, lng: first.lng, label: first.fullLabel };
   const radiusKm = SIZE_META.small.defaultRadiusKm;
@@ -63,6 +78,38 @@ function initialConfig(prev: GameConfig | null): GameConfig {
     seekerName: "Seekers",
     transitTypes: normalizeTransitTypes(undefined),
   };
+}
+
+interface CityInput {
+  osmId: number;
+  extraOsmIds?: number[];
+  name: string;
+  fullLabel: string;
+  lat: number;
+  lng: number;
+}
+
+function cityInputFromPreset(p: PlacePreset): CityInput {
+  return { osmId: p.osmId, extraOsmIds: p.extraOsmIds, name: p.label, fullLabel: p.fullLabel, lat: p.lat, lng: p.lng };
+}
+
+/** Which city boundary the "Use city boundary" button should load for the current circle/board. */
+function initialCityChoice(prev: GameConfig | null): CityInput | null {
+  if (prev?.boundary?.length && prev.boundaryOsmId) {
+    const preset = PLACE_PRESETS.find((p) => p.osmId === prev.boundaryOsmId);
+    return {
+      osmId: prev.boundaryOsmId,
+      extraOsmIds: preset?.extraOsmIds,
+      name: prev.boundaryName ?? prev.center.label.split(",")[0],
+      fullLabel: prev.center.label,
+      lat: prev.center.lat,
+      lng: prev.center.lng,
+    };
+  }
+  const preset = prev
+    ? PLACE_PRESETS.find((p) => Math.abs(p.lat - prev.center.lat) < 1e-4 && Math.abs(p.lng - prev.center.lng) < 1e-4)
+    : PLACE_PRESETS[0];
+  return preset ? cityInputFromPreset(preset) : null;
 }
 
 export default function SetupScreen() {
@@ -88,12 +135,14 @@ export default function SetupScreen() {
   const [stationsTruncated, setStationsTruncated] = useState(false);
   const [reloadTick, setReloadTick] = useState(0);
   const [cityLoading, setCityLoading] = useState(false);
+  const [cityLoadingName, setCityLoadingName] = useState<string | null>(null);
+  const [cityChoice, setCityChoice] = useState<CityInput | null>(() => initialCityChoice(prevConfig));
   const loadSeq = useRef(0);
   const citySeqRef = useRef(0);
   const lastCenterKeyRef = useRef<string | null>(null);
   const forceNextLoadRef = useRef(false);
-  const bootCityRef = useRef(!prevConfig);
-  const bootStartedRef = useRef(false);
+  const cityAbortRef = useRef<AbortController | null>(null);
+  const stationsAbortRef = useRef<AbortController | null>(null);
 
   const cityMode = !!cfg.boundary?.length;
   const circleBounds = useMemo(() => boundsFor(cfg.center, cfg.radiusKm), [cfg.center, cfg.radiusKm]);
@@ -103,7 +152,9 @@ export default function SetupScreen() {
     : `circle:${cfg.center.lat.toFixed(5)},${cfg.center.lng.toFixed(5)},${cfg.radiusKm.toFixed(4)}`;
   const deckSummary = useMemo(() => baseDeckSummary(cfg.mode), [cfg.mode]);
   const sortedBoard = useMemo(() => [...leaderboard].sort((a, b) => b.totalSec - a.totalSec), [leaderboard]);
-  const presetMatch = cityMode ? PLACE_PRESETS.find((p) => p.osmId === cfg.boundaryOsmId) : undefined;
+  const presetMatch = cityChoice
+    ? PLACE_PRESETS.find((p) => p.osmId === cityChoice.osmId && (p.extraOsmIds?.length ?? 0) === (cityChoice.extraOsmIds?.length ?? 0))
+    : undefined;
   const activeTypes = useMemo(() => normalizeTransitTypes(cfg.transitTypes), [cfg.transitTypes]);
   // Stations in play = loaded stations matching the selected transit types. On boards with
   // express/light-rail trams (e.g. Kyiv T1–T5) "Trams" only includes those stations, not
@@ -158,9 +209,26 @@ export default function SetupScreen() {
     };
   }
 
-  function setLocation(center: LatLng & { label: string }) {
-    citySeqRef.current += 1; // cancel any in-flight city boundary fetch
+  /** Abort the in-flight city boundary lookup and invalidate its result. */
+  function cancelCityFetch() {
+    citySeqRef.current += 1;
+    cityAbortRef.current?.abort();
+    cityAbortRef.current = null;
     setCityLoading(false);
+    setCityLoadingName(null);
+  }
+
+  /** Abort the in-flight station lookup and ignore any late response from the old board. */
+  function cancelStationSearch() {
+    loadSeq.current += 1;
+    stationsAbortRef.current?.abort();
+    stationsAbortRef.current = null;
+  }
+
+  function setLocation(center: LatLng & { label: string }) {
+    cancelCityFetch();
+    cancelStationSearch();
+    setCityChoice(null); // arbitrary point — no known city boundary to switch to
     setCfg((c) => ({
       ...clearCityFields(c),
       center,
@@ -171,6 +239,8 @@ export default function SetupScreen() {
     }));
     setPickTarget(null);
     bumpFit(center);
+    // Restart the station lookup even if the circle key happened to be unchanged.
+    setReloadTick((t) => t + 1);
   }
 
   function chooseSize(size: GameSize) {
@@ -199,8 +269,8 @@ export default function SetupScreen() {
   }
 
   function switchToCircle() {
-    citySeqRef.current += 1;
-    setCityLoading(false);
+    cancelCityFetch();
+    cancelStationSearch();
     setCfg((c) => {
       const radiusKm = SIZE_META[c.size].defaultRadiusKm;
       return {
@@ -214,30 +284,25 @@ export default function SetupScreen() {
     setFitKey(`${cfg.center.lat.toFixed(4)},${cfg.center.lng.toFixed(4)},circle:${Date.now()}`);
   }
 
-  interface CityInput {
-    osmId: number;
-    extraOsmIds?: number[];
-    name: string;
-    fullLabel: string;
-    lat: number;
-    lng: number;
-  }
-
   async function loadCity(input: CityInput) {
+    cancelCityFetch();
+    cancelStationSearch();
     const seq = ++citySeqRef.current;
-    loadSeq.current += 1; // cancel any in-flight station load for the previous board
+    const ctrl = new AbortController();
+    cityAbortRef.current = ctrl;
     setCityLoading(true);
+    setCityLoadingName(input.name);
     setStationsStatus("loading");
     setStationsError(null);
     setStationsTruncated(false);
     setAllStations([]);
     setPickTarget(null);
     try {
-      const boundary = await fetchCityBoundary([input.osmId, ...(input.extraOsmIds ?? [])], { lat: input.lat, lng: input.lng });
-      if (seq !== citySeqRef.current) return;
+      const boundary = await fetchCityBoundary([input.osmId, ...(input.extraOsmIds ?? [])], { lat: input.lat, lng: input.lng }, false, ctrl.signal);
+      if (ctrl.signal.aborted || seq !== citySeqRef.current) return;
       const areaSqMi = sqMiFromSqKm(boundary.areaKm2);
       const padded = padBounds(boundary.bounds, 0.035);
-      bootCityRef.current = false;
+      setCityChoice(input);
       setCfg((c) => ({
         ...c,
         center: { lat: input.lat, lng: input.lng, label: input.fullLabel },
@@ -252,23 +317,43 @@ export default function SetupScreen() {
       }));
       setFitKey(`city:${input.osmId}:${input.extraOsmIds?.length ?? 0}:${Date.now()}`);
       setCityLoading(false);
+      setCityLoadingName(null);
       setReloadTick((t) => t + 1);
     } catch (err) {
-      if (seq !== citySeqRef.current) return;
+      if (ctrl.signal.aborted || seq !== citySeqRef.current) return;
       const msg = err instanceof Error ? err.message : "Couldn't load the city boundary.";
-      const wasBooting = bootCityRef.current;
-      bootCityRef.current = false;
       setCityLoading(false);
-      pushToast("error", `Couldn't load ${input.name}'s boundary`, `${msg} ${wasBooting ? "Using a circular board instead." : "Keeping the previous board."}`);
+      setCityLoadingName(null);
+      pushToast("error", `Couldn't load ${input.name}'s boundary`, `${msg} Keeping the current board.`);
       // Reload/restore stations for whatever board is currently in config.
       setReloadTick((t) => t + 1);
+    } finally {
+      if (cityAbortRef.current === ctrl) cityAbortRef.current = null;
     }
   }
 
-  function choosePreset(p: (typeof PLACE_PRESETS)[number]) {
+  function choosePreset(p: PlacePreset) {
     setQuery("");
     setResults([]);
-    void loadCity({ osmId: p.osmId, extraOsmIds: p.extraOsmIds, name: p.label, fullLabel: p.fullLabel, lat: p.lat, lng: p.lng });
+    cancelCityFetch();
+    cancelStationSearch();
+    setCityChoice(cityInputFromPreset(p));
+    // Presets drop a circle around the city by default; the "Use city boundary" button
+    // in the board summary switches to the city's full OSM boundary.
+    setCfg((c) => {
+      const radiusKm = SIZE_META[c.size].defaultRadiusKm;
+      return {
+        ...clearCityFields(c),
+        center: { lat: p.lat, lng: p.lng, label: p.fullLabel },
+        radiusKm,
+        seekerStart: { lat: p.lat, lng: p.lng },
+        hiderStart: { lat: p.lat, lng: p.lng },
+      };
+    });
+    setPickTarget(null);
+    setFitKey(`preset:${p.id}:${Date.now()}`);
+    // Restart the station lookup even if this preset's circle was already selected.
+    setReloadTick((t) => t + 1);
   }
 
   function chooseSearchResult(r: GeocodeResult) {
@@ -281,19 +366,22 @@ export default function SetupScreen() {
     }
   }
 
-  // On a fresh visit, boot straight into the default city (Kyiv) with its boundary and auto size.
-  useEffect(() => {
-    if (!bootCityRef.current || bootStartedRef.current) return;
-    bootStartedRef.current = true;
-    const first = PLACE_PRESETS[0];
-    void loadCity({ osmId: first.osmId, name: first.label, fullLabel: first.fullLabel, lat: first.lat, lng: first.lng });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  // Stop any in-flight lookups if SetupScreen unmounts.
+  useEffect(
+    () => () => {
+      cityAbortRef.current?.abort();
+      stationsAbortRef.current?.abort();
+    },
+    [],
+  );
 
   // Load transit stations whenever the board (city boundary or circle) changes.
+  // Changing city/board aborts the previous Overpass request instead of leaving it running.
   useEffect(() => {
-    if (bootCityRef.current) return;
     const seq = ++loadSeq.current;
+    stationsAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    stationsAbortRef.current = ctrl;
     setStationsStatus("loading");
     setStationsError(null);
     setAllStations([]);
@@ -307,9 +395,9 @@ export default function SetupScreen() {
     const timer = setTimeout(async () => {
       try {
         const res = cityBoundary && polygonBounds
-          ? await fetchTransitStationsInBoundary(cityBoundary, polygonBounds, center, force)
-          : await fetchTransitStations(center, radiusKm, circleB, force);
-        if (seq !== loadSeq.current) return;
+          ? await fetchTransitStationsInBoundary(cityBoundary, polygonBounds, center, force, ctrl.signal)
+          : await fetchTransitStations(center, radiusKm, circleB, force, ctrl.signal);
+        if (ctrl.signal.aborted || seq !== loadSeq.current) return;
         const list = res.stations;
         setAllStations(list);
         setStationsTruncated(res.truncated);
@@ -323,13 +411,17 @@ export default function SetupScreen() {
           return { ...c, seekerStart };
         });
       } catch (err) {
-        if (seq !== loadSeq.current) return;
+        if (ctrl.signal.aborted || seq !== loadSeq.current) return;
         setAllStations([]);
         setStationsStatus("error");
         setStationsError(err instanceof Error ? err.message : "Couldn't load transit stations from OpenStreetMap.");
       }
     }, 420);
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      ctrl.abort();
+      if (stationsAbortRef.current === ctrl) stationsAbortRef.current = null;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [stationsKey, reloadTick]);
 
@@ -627,7 +719,7 @@ export default function SetupScreen() {
               <span className="step-num">02</span>
               <div>
                 <h2>Pick the playing area</h2>
-                <p>Choose a city to play across its full boundary (size auto-selected), or search any point to drop a circular board.</p>
+                <p>Boards are circular by default — pick a city preset or search any point to drop a circle. Use the <strong>Use city boundary</strong> button to play across the whole city boundary instead (size auto-selected).</p>
               </div>
             </div>
 
@@ -697,15 +789,33 @@ export default function SetupScreen() {
                   {formatCoord(cfg.center)} · {cityMode ? `${Math.round(cfg.boundaryAreaSqMi ?? 0).toLocaleString()} sq mi` : `${radiusDisplay} radius`}
                 </span>
               </div>
-              {cityMode ? (
-                <button type="button" className="chip-btn" onClick={switchToCircle} title="Switch from the city boundary to a circular board">
-                  <Crosshair size={14} /> Use circle instead
-                </button>
-              ) : (
-                <button type="button" className={`chip-btn ${pickTarget === "center" ? "active" : ""}`} onClick={() => setPickTarget(pickTarget === "center" ? null : "center")}>
-                  <Crosshair size={14} /> Pick on map
-                </button>
-              )}
+              <div className="board-actions">
+                {cityMode ? (
+                  <button type="button" className="chip-btn" onClick={switchToCircle} title="Switch from the city boundary to a circular board">
+                    <Crosshair size={14} /> Use circle instead
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      className={`chip-btn ${pickTarget === "center" ? "active" : ""}`}
+                      onClick={() => setPickTarget(pickTarget === "center" ? null : "center")}
+                    >
+                      <Crosshair size={14} /> Pick on map
+                    </button>
+                    {cityChoice && (
+                      <button
+                        type="button"
+                        className="chip-btn city-boundary-btn"
+                        onClick={() => void loadCity(cityChoice)}
+                        title={`Switch to ${cityChoice.name}'s full OpenStreetMap city boundary`}
+                      >
+                        <MapPin size={14} /> Use city boundary
+                      </button>
+                    )}
+                  </>
+                )}
+              </div>
             </div>
 
             <div className="size-grid">
@@ -793,8 +903,8 @@ export default function SetupScreen() {
                 <p className="field-note">
                   The playable board is a circle with this radius, {formatCoord({ lat: bounds.north, lng: bounds.west })} to{" "}
                   {formatCoord({ lat: bounds.south, lng: bounds.east })}. Only transit stations inside the circle can be hiding locations. Each station carries a{" "}
-                  {sizeMeta.zoneRadiusM >= 800 ? "½ mile (800 m)" : "¼ mile (400 m)"} hiding zone around it. Search for a city and pick a <strong>City boundary</strong> result to play
-                  across that whole city instead.
+                  {sizeMeta.zoneRadiusM >= 800 ? "½ mile (800 m)" : "¼ mile (400 m)"} hiding zone around it. Click <strong>Use city boundary</strong> to play across the whole
+                  city boundary instead.
                 </p>
               </>
             ) : (
@@ -854,7 +964,7 @@ export default function SetupScreen() {
                   <div>
                     <strong>
                       {cityLoading
-                        ? `Loading ${cfg.center.label.split(",")[0]} city boundary…`
+                        ? `Loading ${cityLoadingName ?? cfg.center.label.split(",")[0]} city boundary…`
                         : cityMode
                           ? `Finding transit stations inside ${cfg.boundaryName ?? "the city"}…`
                           : "Finding transit stations inside the circle…"}

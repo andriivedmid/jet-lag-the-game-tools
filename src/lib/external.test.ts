@@ -3,10 +3,13 @@ import {
   adminDivisionFor,
   clearAdminCaches,
   clearPoiCache,
+  clearStationCache,
   fetchAdminGeometries,
   fetchPointAdmins,
   fetchPois,
   fetchStationAdmins,
+  fetchTransitStations,
+  runOverpass,
   isInactiveStation,
   normalizeStations,
   stationKind,
@@ -341,5 +344,88 @@ describe("POI search beyond the board", () => {
     const cluster = res.features.find((f) => f.name !== "Far Park")!;
     expect(["way/1", "way/2", "way/3"]).toContain(cluster.id);
     expect(cluster.lat).toBeCloseTo((50.4502 + 50.4503 + 50.4504) / 3, 4);
+  });
+});
+
+describe("cancelling in-flight Overpass lookups", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    clearStationCache();
+  });
+
+  function hangUntilAborted(signals: AbortSignal[], winnerFirst = false) {
+    let calls = 0;
+    return vi.fn((_url: unknown, init?: RequestInit) => {
+      const sig = init?.signal;
+      if (sig) signals.push(sig);
+      const call = calls++;
+      if (winnerFirst && call === 0) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ elements: [{ type: "node", id: 1 }] }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      return new Promise<Response>((_resolve, reject) => {
+        const abort = () => reject(new DOMException("Aborted", "AbortError"));
+        if (!sig || sig.aborted) abort();
+        else sig.addEventListener("abort", abort, { once: true });
+      });
+    });
+  }
+
+  it("aborts every Overpass mirror request when the abort signal fires", async () => {
+    const signals: AbortSignal[] = [];
+    vi.stubGlobal("fetch", hangUntilAborted(signals));
+    const ctrl = new AbortController();
+    const p = runOverpass("[out:json];node;out;", 5000, { signal: ctrl.signal });
+    ctrl.abort();
+    await expect(p).rejects.toThrow(/Abort/i);
+    expect(signals.length).toBeGreaterThan(0);
+    expect(signals.every((s) => s.aborted)).toBe(true);
+  });
+
+  it("cancels the losing mirror requests as soon as one mirror answers", async () => {
+    const signals: AbortSignal[] = [];
+    vi.stubGlobal("fetch", hangUntilAborted(signals, true));
+    const els = await runOverpass("[out:json];node;out;", 5000);
+    expect(els).toHaveLength(1);
+    expect(signals.length).toBeGreaterThan(1);
+    expect(signals[0].aborted).toBe(false);
+    expect(signals.slice(1).every((s) => s.aborted)).toBe(true);
+  });
+
+  it("stops a station search when cancelled and does not poison the cache for a retry", async () => {
+    const signals: AbortSignal[] = [];
+    let hang = true;
+    const empty = () => new Response(JSON.stringify({ elements: [] }), { status: 200, headers: { "Content-Type": "application/json" } });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((_url: unknown, init?: RequestInit) => {
+        if (!hang) return Promise.resolve(empty());
+        const sig = init?.signal;
+        if (sig) signals.push(sig);
+        return new Promise<Response>((_resolve, reject) => {
+          const abort = () => reject(new DOMException("Aborted", "AbortError"));
+          if (!sig || sig.aborted) abort();
+          else sig.addEventListener("abort", abort, { once: true });
+        });
+      }),
+    );
+    const ctrl = new AbortController();
+    const center = { lat: 50.1234, lng: 30.9876 };
+    const bounds: Bounds = { south: 49.9, west: 30.6, north: 50.3, east: 31.3 };
+    const first = fetchTransitStations(center, 2.5, bounds, false, ctrl.signal);
+    ctrl.abort();
+    await expect(first).rejects.toThrow(/Abort/i);
+    expect(signals.length).toBeGreaterThan(0);
+    expect(signals.every((s) => s.aborted)).toBe(true);
+
+    // The cancelled lookup removed its pending cache entry, so a later retry fetches again.
+    hang = false;
+    const retry = await fetchTransitStations(center, 2.5, bounds, false);
+    expect(retry.stations).toEqual([]);
+    expect(retry.truncated).toBe(false);
   });
 });

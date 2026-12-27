@@ -17,8 +17,17 @@ import { persistentClear, persistentDelete, persistentEntries, persistentGet, pe
 
 export function fetchWithTimeout(input: string, init: RequestInit = {}, ms = 20000): Promise<Response> {
   const ctrl = new AbortController();
+  const outer = init.signal;
+  const onAbort = () => ctrl.abort();
+  if (outer) {
+    if (outer.aborted) ctrl.abort();
+    else outer.addEventListener("abort", onAbort, { once: true });
+  }
   const timer = setTimeout(() => ctrl.abort(), ms);
-  return fetch(input, { ...init, signal: ctrl.signal }).finally(() => clearTimeout(timer));
+  return fetch(input, { ...init, signal: ctrl.signal }).finally(() => {
+    clearTimeout(timer);
+    outer?.removeEventListener("abort", onAbort);
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -152,13 +161,14 @@ const OVERPASS_ENDPOINTS = [
   "https://overpass-api.de/api/interpreter",
 ];
 
-async function queryOverpass(endpoint: string, query: string, timeoutMs: number): Promise<OverpassElement[]> {
+async function queryOverpass(endpoint: string, query: string, timeoutMs: number, signal?: AbortSignal): Promise<OverpassElement[]> {
   const res = await fetchWithTimeout(
     endpoint,
     {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8", Accept: "application/json" },
       body: `data=${encodeURIComponent(query)}`,
+      signal,
     },
     timeoutMs,
   );
@@ -182,9 +192,26 @@ async function queryOverpass(endpoint: string, query: string, timeoutMs: number)
  * With `{ nonEmpty: true }`, an empty reply doesn't win the race: we wait for a
  * mirror that actually has data (or return [] only if every usable mirror is empty).
  */
-export async function runOverpass(query: string, timeoutMs = 18000, opts: { nonEmpty?: boolean } = {}): Promise<OverpassElement[]> {
+export async function runOverpass(
+  query: string,
+  timeoutMs = 18000,
+  opts: { nonEmpty?: boolean; signal?: AbortSignal } = {},
+): Promise<OverpassElement[]> {
+  // One internal controller aborts the losing mirrors once a mirror wins, and also forwards
+  // the caller's abort signal (e.g. the user switched cities while stations were loading).
+  const raceCtrl = new AbortController();
+  const outer = opts.signal;
+  const onOuterAbort = () => raceCtrl.abort();
+  if (outer) {
+    if (outer.aborted) raceCtrl.abort();
+    else outer.addEventListener("abort", onOuterAbort, { once: true });
+  }
+  if (outer?.aborted) {
+    outer.removeEventListener("abort", onOuterAbort);
+    throw new DOMException("Aborted", "AbortError");
+  }
   const tasks = OVERPASS_ENDPOINTS.map((endpoint) =>
-    queryOverpass(endpoint, query, timeoutMs).then((els) => {
+    queryOverpass(endpoint, query, timeoutMs, raceCtrl.signal).then((els) => {
       if (opts.nonEmpty && els.length === 0) throw new Error("__EMPTY__");
       return els;
     }),
@@ -192,6 +219,7 @@ export async function runOverpass(query: string, timeoutMs = 18000, opts: { nonE
   try {
     return await Promise.any(tasks);
   } catch (err) {
+    if (outer?.aborted) throw new DOMException("Aborted", "AbortError");
     if (opts.nonEmpty && err instanceof AggregateError) {
       const messages = err.errors.map((e) => (e instanceof Error ? e.message : String(e)));
       if (messages.includes("__EMPTY__")) return [];
@@ -208,6 +236,10 @@ export async function runOverpass(query: string, timeoutMs = 18000, opts: { nonE
           ? err.message
           : "network error";
     throw new Error(`OpenStreetMap data is unavailable right now (${detail}).`);
+  } finally {
+    outer?.removeEventListener("abort", onOuterAbort);
+    // Cancel any losing mirror requests; the winning response has already been fully read.
+    raceCtrl.abort();
   }
 }
 
@@ -814,6 +846,7 @@ export async function fetchTransitStationsInBoundary(
   bounds: Bounds,
   center: LatLng,
   force = false,
+  signal?: AbortSignal,
 ): Promise<{ stations: TransitStation[]; truncated: boolean }> {
   const key = `poly:${boundsKey(bounds)}|${rings.length}|${rings[0]?.outer.length ?? 0}|${rings[0]?.outer[0]?.lat.toFixed(4) ?? ""}`;
   if (force) {
@@ -829,12 +862,12 @@ export async function fetchTransitStationsInBoundary(
     return hit;
   }
   const promise = (async () => {
-    const elements = await runOverpass(stationQuery(bounds), 60000, { nonEmpty: true });
+    const elements = await runOverpass(stationQuery(bounds), 60000, { nonEmpty: true, signal });
     const result = normalizeStations(elements, center, 0, elements.length >= STATION_QUERY_LIMIT, (st) => pointInBoundary(rings, st));
     persistentSet("stations", key, result, 6);
     return result;
   })().catch((err) => {
-    polygonStationCache.delete(key);
+    if (polygonStationCache.get(key) === promise) polygonStationCache.delete(key);
     throw err;
   });
   polygonStationCache.set(key, promise);
@@ -845,7 +878,7 @@ export async function fetchTransitStationsInBoundary(
  * Fetch one OSM boundary relation (city/town/etc.), or several relations to union into one
  * metro-area board, and turn their geometry into a playable polygon/multi-polygon.
  */
-export async function fetchCityBoundary(osmIds: number | number[], centerHint: LatLng, force = false): Promise<CityBoundary> {
+export async function fetchCityBoundary(osmIds: number | number[], centerHint: LatLng, force = false, signal?: AbortSignal): Promise<CityBoundary> {
   const ids = [...new Set((Array.isArray(osmIds) ? osmIds : [osmIds]).filter((id) => Number.isFinite(id)))];
   if (!ids.length) throw new Error("No boundary relation was provided.");
   // The relation geometry is immutable, so the cache key is just the relation id(s) — the
@@ -867,7 +900,7 @@ export async function fetchCityBoundary(osmIds: number | number[], centerHint: L
     const timeoutSec = ids.length > 1 ? 60 : 45;
     const relClause = ids.length === 1 ? `rel(${ids[0]});` : `(${ids.map((id) => `rel(${id});`).join("")});`;
     const query = `[out:json][timeout:${timeoutSec}];${relClause}out geom;`;
-    const elements = await runOverpass(query, timeoutSec * 1000, { nonEmpty: true });
+    const elements = await runOverpass(query, timeoutSec * 1000, { nonEmpty: true, signal });
     const memberLists: BoundaryMember[][] = [];
     for (const id of ids) {
       const rel = elements.find((e) => e.type === "relation" && e.id === id);
@@ -891,14 +924,20 @@ export async function fetchCityBoundary(osmIds: number | number[], centerHint: L
       return boundary;
     })
     .catch((err) => {
-      cityBoundaryCache.delete(key);
+      if (cityBoundaryCache.get(key) === promise) cityBoundaryCache.delete(key);
       throw err;
     });
   cityBoundaryCache.set(key, promise);
   return promise;
 }
 
-export async function fetchTransitStations(center: LatLng, radiusKm: number, bounds: Bounds, force = false): Promise<{ stations: TransitStation[]; truncated: boolean }> {
+export async function fetchTransitStations(
+  center: LatLng,
+  radiusKm: number,
+  bounds: Bounds,
+  force = false,
+  signal?: AbortSignal,
+): Promise<{ stations: TransitStation[]; truncated: boolean }> {
   const key = `${center.lat.toFixed(4)},${center.lng.toFixed(4)},${radiusKm.toFixed(3)}`;
   if (force) {
     stationCache.delete(key);
@@ -913,12 +952,12 @@ export async function fetchTransitStations(center: LatLng, radiusKm: number, bou
     return hit;
   }
   const promise = (async () => {
-    const elements = await runOverpass(stationQuery(bounds), 60000, { nonEmpty: true });
+    const elements = await runOverpass(stationQuery(bounds), 60000, { nonEmpty: true, signal });
     const result = normalizeStations(elements, center, radiusKm, elements.length >= STATION_QUERY_LIMIT);
     persistentSet("stations", key, result, 6);
     return result;
   })().catch((err) => {
-    stationCache.delete(key);
+    if (stationCache.get(key) === promise) stationCache.delete(key);
     throw err;
   });
   stationCache.set(key, promise);
