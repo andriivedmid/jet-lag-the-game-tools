@@ -12,6 +12,7 @@ import {
   simplifyRing,
   sqMiFromSqKm,
   stitchWays,
+  unionBoundaryFromRelations,
   type BoundaryMember,
   type BoundaryRing,
 } from "./boundary";
@@ -104,6 +105,20 @@ describe("boundary geometry", () => {
     expect(pointInBoundary(combined.rings, { lat: 50.45, lng: 30.60 })).toBe(true);
     // Gap between the two towns is not part of the board.
     expect(pointInBoundary(combined.rings, { lat: 50.45, lng: 30.555 })).toBe(false);
+  });
+
+  it("dissolves shared town borders into one clean outer boundary", () => {
+    const west = members([{ pts: square(50.4, 30.45, 0.1, 2) }]);
+    const east = members([{ pts: square(50.4, 30.55, 0.1, 2) }]);
+    const merged = unionBoundaryFromRelations([west, east], { lat: 50.45, lng: 30.55 })!;
+    expect(merged.rings).toHaveLength(1);
+    expect(merged.rings[0].holes).toHaveLength(0);
+    expect(merged.areaKm2).toBeGreaterThan(120);
+    expect(merged.areaKm2).toBeLessThan(240);
+    expect(pointInBoundary(merged.rings, { lat: 50.45, lng: 30.549 })).toBe(true); // used to be the border between towns
+    expect(pointInBoundary(merged.rings, { lat: 50.45, lng: 30.6 })).toBe(true);
+    // No leftover vertex along the internal shared border at the middle of the merged area.
+    expect(merged.rings[0].outer.some((p) => Math.abs(p.lat - 50.45) < 1e-9 && Math.abs(p.lng - 30.55) < 1e-9)).toBe(false);
   });
 
   it("computes polygon area and point-in-ring correctly", () => {

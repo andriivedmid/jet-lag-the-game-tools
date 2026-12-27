@@ -12,7 +12,7 @@ import type {
 } from "../types";
 import { POI_META } from "../data/questions";
 import { boundsKey, haversineMeters } from "./geo";
-import { boundaryFromRelation, combineBoundaries, padBounds, pointInBoundary, type BoundaryMember, type BoundaryRing, type CityBoundary } from "./boundary";
+import { boundaryFromRelation, padBounds, pointInBoundary, unionBoundaryFromRelations, type BoundaryMember, type BoundaryRing, type CityBoundary } from "./boundary";
 
 export function fetchWithTimeout(input: string, init: RequestInit = {}, ms = 20000): Promise<Response> {
   const ctrl = new AbortController();
@@ -558,18 +558,23 @@ export async function fetchCityBoundary(osmIds: number | number[], centerHint: L
     const relClause = ids.length === 1 ? `rel(${ids[0]});` : `(${ids.map((id) => `rel(${id});`).join("")});`;
     const query = `[out:json][timeout:${timeoutSec}];${relClause}out geom;`;
     const elements = await runOverpass(query, timeoutSec * 1000, { nonEmpty: true });
-    const parts: CityBoundary[] = [];
+    const memberLists: BoundaryMember[][] = [];
     for (const id of ids) {
       const rel = elements.find((e) => e.type === "relation" && e.id === id);
       if (!rel) throw new Error(ids.length > 1 ? `Boundary relation ${id} was not found on OpenStreetMap.` : "City boundary relation was not found on OpenStreetMap.");
       const members = ((rel as unknown as { members?: BoundaryMember[] }).members ?? []) as BoundaryMember[];
-      const boundary = boundaryFromRelation(members, centerHint);
-      if (!boundary || !boundary.rings.length) {
-        throw new Error(ids.length > 1 ? "Could not assemble a polygon from one of this area's boundaries." : "Could not assemble a polygon from this city's boundary.");
+      if (ids.length === 1) {
+        const boundary = boundaryFromRelation(members, centerHint);
+        if (!boundary || !boundary.rings.length) throw new Error("Could not assemble a polygon from this city's boundary.");
+        return boundary;
       }
-      parts.push(boundary);
+      memberLists.push(members);
     }
-    return parts.length === 1 ? parts[0] : combineBoundaries(parts)!;
+    // Multi-town boards (e.g. Larger Boston Area): dissolve shared borders so only the outer
+    // boundary and genuine enclave holes are drawn instead of a web of internal city lines.
+    const union = unionBoundaryFromRelations(memberLists, centerHint);
+    if (!union || !union.rings.length) throw new Error("Could not assemble a polygon from this area's boundaries.");
+    return union;
   })().catch((err) => {
     cityBoundaryCache.delete(key);
     throw err;

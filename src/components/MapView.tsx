@@ -55,6 +55,7 @@ export default function MapView() {
   const mapRef = useRef<L.Map | null>(null);
   const zoneGroupRef = useRef<L.LayerGroup | null>(null);
   const boardCircleRef = useRef<L.Circle | null>(null);
+  const boardOutlineRef = useRef<L.Circle | null>(null);
   const boundaryGroupRef = useRef<L.LayerGroup | null>(null);
   const stationGroupRef = useRef<L.LayerGroup | null>(null);
   const lastHideoutFocusRef = useRef<string>("");
@@ -104,10 +105,10 @@ export default function MapView() {
     }).setView([config.center.lat, config.center.lng], 12);
     map.createPane("zonePane");
     map.getPane("zonePane")!.style.zIndex = "410";
-    map.createPane("boardPane");
-    map.getPane("boardPane")!.style.zIndex = "415";
     map.createPane("adminPane");
     map.getPane("adminPane")!.style.zIndex = "420";
+    map.createPane("boardPane");
+    map.getPane("boardPane")!.style.zIndex = "435";
     map.createPane("stationPane");
     map.getPane("stationPane")!.style.zIndex = "440";
     map.createPane("previewPane");
@@ -142,6 +143,7 @@ export default function MapView() {
       mapRef.current = null;
       zoneGroupRef.current = null;
       boardCircleRef.current = null;
+      boardOutlineRef.current = null;
       boundaryGroupRef.current = null;
       stationGroupRef.current = null;
       seekerRef.current = null;
@@ -179,7 +181,7 @@ export default function MapView() {
     for (const ring of config.boundary ?? []) {
       const latlngs = [ring.outer, ...ring.holes].map((r) => r.map((p) => [p.lat, p.lng] as [number, number]));
       L.polygon(latlngs, {
-        pane: "overlayPane",
+        pane: "boardPane",
         color: "#121826",
         weight: 2,
         dashArray: "7 7",
@@ -190,46 +192,114 @@ export default function MapView() {
     }
   }, [config.boundary, hasBoundary]);
 
-  // Organic zone overlay (hider view / endgame only) + circular edge
+  // Circular board: dark fill (hider view) below zones + crisp outline above zones.
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
-    if (!showStationAreas) {
-      if (boardOverlayRef.current) {
-        boardOverlayRef.current.remove();
-        boardOverlayRef.current = null;
-      }
-    } else {
-      const latLngBounds = L.latLngBounds([board.bounds.south, board.bounds.west], [board.bounds.north, board.bounds.east]);
-      if (!boardOverlayRef.current) {
-        boardOverlayRef.current = L.imageOverlay(overlay.dataUrl, latLngBounds, {
+    if (!hasBoundary) {
+      const center: [number, number] = [config.center.lat, config.center.lng];
+      const radius = config.radiusKm * 1000;
+      if (!boardCircleRef.current) {
+        boardCircleRef.current = L.circle(center, {
           pane: "overlayPane",
+          radius,
+          stroke: false,
+          fill: showStationAreas,
+          fillColor: "#0c1323",
+          fillOpacity: 0.58,
           interactive: false,
-          className: "board-overlay",
         }).addTo(map);
       } else {
-        boardOverlayRef.current.setUrl(overlay.dataUrl);
-        boardOverlayRef.current.setBounds(latLngBounds);
+        boardCircleRef.current.setLatLng(center);
+        boardCircleRef.current.setRadius(radius);
+        boardCircleRef.current.setStyle({ fill: showStationAreas, fillColor: "#0c1323", fillOpacity: 0.58 });
       }
-    }
-    if (!hasBoundary) {
-      if (!boardCircleRef.current) {
-        boardCircleRef.current = L.circle([config.center.lat, config.center.lng], {
-          radius: config.radiusKm * 1000,
+      if (!boardOutlineRef.current) {
+        boardOutlineRef.current = L.circle(center, {
+          pane: "boardPane",
+          radius,
           color: "#121826",
           weight: 2.2,
           fill: false,
           interactive: false,
         }).addTo(map);
       } else {
-        boardCircleRef.current.setLatLng([config.center.lat, config.center.lng]);
-        boardCircleRef.current.setRadius(config.radiusKm * 1000);
+        boardOutlineRef.current.setLatLng(center);
+        boardOutlineRef.current.setRadius(radius);
       }
-    } else if (boardCircleRef.current) {
-      boardCircleRef.current.remove();
-      boardCircleRef.current = null;
+    } else {
+      if (boardCircleRef.current) {
+        boardCircleRef.current.remove();
+        boardCircleRef.current = null;
+      }
+      if (boardOutlineRef.current) {
+        boardOutlineRef.current.remove();
+        boardOutlineRef.current = null;
+      }
     }
-  }, [overlay.dataUrl, board.bounds, config.center.lat, config.center.lng, config.radiusKm, hasBoundary, showStationAreas]);
+  }, [config.center.lat, config.center.lng, config.radiusKm, hasBoundary, showStationAreas]);
+
+  // Organic zones as vector polygons, so borders stay razor-sharp at every zoom level.
+  useEffect(() => {
+    const group = zoneGroupRef.current;
+    if (!group) return;
+    group.clearLayers();
+    if (!showStationAreas) return;
+    const { south, west, north, east } = board.bounds;
+    const U = overlay.grid;
+    const toLatLngs = (rings: Ring[]) =>
+      rings.map((ring) => ring.map(([x, y]) => [north - (y / U) * (north - south), west + (x / U) * (east - west)] as [number, number]));
+    // Boundary boards keep the board lightly tinted and mark eliminated stations' zones dark.
+    // Circular boards use the dark circle fill underneath instead, so only alive zones draw here.
+    if (hasBoundary && overlay.deadRings.length) {
+      L.polygon(toLatLngs(overlay.deadRings), {
+        pane: "zonePane",
+        interactive: false,
+        color: "#121826",
+        weight: 2.2,
+        opacity: 0.88,
+        fillColor: "#0c1323",
+        fillOpacity: 0.58,
+        fillRule: "evenodd",
+      }).addTo(group);
+    }
+    if (overlay.rings.length) {
+      L.polygon(toLatLngs(overlay.rings), {
+        pane: "zonePane",
+        interactive: false,
+        color: "#121826",
+        weight: 2.8,
+        opacity: 0.95,
+        fillColor: "#c8f05a",
+        fillOpacity: 0.66,
+        fillRule: "evenodd",
+      }).addTo(group);
+    }
+  }, [overlay.rings, overlay.deadRings, overlay.grid, showStationAreas, hasBoundary, board.bounds]);
+
+  // Hider mode frames the hideout's hiding zone as the default view. The user can
+  // still pan/zoom freely; we only refit when entering hider mode or changing hideout.
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    if (phase === "moving" || phase === "ended") {
+      lastHideoutFocusRef.current = "";
+      prevRoleRef.current = role;
+      fitBoard();
+      return;
+    }
+    if (role !== "hider") {
+      if (prevRoleRef.current === "hider") fitBoard();
+      lastHideoutFocusRef.current = "";
+      prevRoleRef.current = role;
+      return;
+    }
+    prevRoleRef.current = role;
+    const key = `${hider.lat.toFixed(6)},${hider.lng.toFixed(6)}:${zoneRadiusM}`;
+    if (lastHideoutFocusRef.current === key) return;
+    lastHideoutFocusRef.current = key;
+    map.fitBounds(L.latLng(hider.lat, hider.lng).toBounds(zoneRadiusM * 2), { padding: [12, 12], animate: true });
+  }, [role, phase, hider.lat, hider.lng, zoneRadiusM, fitBoard]);
 
   // Pulse the progress bar whenever stations are eliminated
   useEffect(() => {
@@ -321,10 +391,10 @@ export default function MapView() {
           pane: "previewPane",
           radius: zoneRadiusM,
           color: "#ff5d3a",
-          weight: 1.8,
-          dashArray: "5 6",
+          weight: 2.4,
+          dashArray: "7 6",
           fillColor: "#ff5d3a",
-          fillOpacity: 0.07,
+          fillOpacity: 0.08,
           interactive: false,
         }).addTo(map);
       } else {

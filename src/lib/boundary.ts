@@ -295,6 +295,160 @@ export function boundaryFromRelation(members: BoundaryMember[], centerHint: LatL
   return { rings, bounds: boundaryBounds(rings), areaKm2: boundaryAreaKm2(rings) };
 }
 
+function rawRelationRings(members: BoundaryMember[]): LatLng[][] {
+  const outerWays: LatLng[][] = [];
+  const innerWays: LatLng[][] = [];
+  for (const m of members) {
+    if (m.type !== "way" || !Array.isArray(m.geometry)) continue;
+    const pts: LatLng[] = [];
+    for (const g of m.geometry) {
+      if (typeof g.lat === "number" && typeof g.lon === "number") pts.push({ lat: g.lat, lng: g.lon });
+    }
+    if (pts.length < 2) continue;
+    if (m.role === "inner") innerWays.push(pts);
+    else outerWays.push(pts);
+  }
+  return [...stitchWays(outerWays), ...stitchWays(innerWays)];
+}
+
+/**
+ * Dissolve several neighbouring OSM boundary relations into one clean outer boundary.
+ * Shared edges (including town holes that border an included town) appear twice and cancel,
+ * so the result has no internal city-border lines. Remaining loops are classified as outer
+ * rings or holes by nesting depth and simplified once.
+ */
+export function unionBoundaryFromRelations(memberLists: BoundaryMember[][], centerHint: LatLng): CityBoundary | null {
+  const coords = new Map<string, LatLng>();
+  const edgeCounts = new Map<string, { a: string; b: string; count: number }>();
+  const edgeKey = (a: string, b: string) => (a < b ? `${a}|${b}` : `${b}|${a}`);
+  const addEdge = (a: LatLng, b: LatLng) => {
+    if (samePoint(a, b)) return;
+    const ka = coordKey(a);
+    const kb = coordKey(b);
+    if (ka === kb) return;
+    coords.set(ka, a);
+    coords.set(kb, b);
+    const key = edgeKey(ka, kb);
+    const existing = edgeCounts.get(key);
+    if (existing) existing.count += 1;
+    else edgeCounts.set(key, { a: ka, b: kb, count: 1 });
+  };
+  for (const members of memberLists) {
+    for (const ring of rawRelationRings(members)) {
+      for (let i = 0; i < ring.length; i++) addEdge(ring[i], ring[(i + 1) % ring.length]);
+    }
+  }
+
+  // Keep only edges that belong to an odd number of input rings (unshared boundary edges).
+  const adj = new Map<string, string[]>();
+  const link = (a: string, b: string) => {
+    const list = adj.get(a);
+    if (list) list.push(b);
+    else adj.set(a, [b]);
+  };
+  for (const [key, e] of edgeCounts) {
+    if (e.count % 2 === 0) continue;
+    void key;
+    link(e.a, e.b);
+    link(e.b, e.a);
+  }
+
+  const used = new Set<string>();
+  const loops: LatLng[][] = [];
+  for (const [start, nbrs] of adj) {
+    for (const first of nbrs) {
+      const startKey = edgeKey(start, first);
+      if (used.has(startKey)) continue;
+      used.add(startKey);
+      const loop: LatLng[] = [coords.get(start)!];
+      let prev = start;
+      let cur = first;
+      let guard = 0;
+      while (cur !== start && guard++ < 1_000_000) {
+        loop.push(coords.get(cur)!);
+        const nexts = (adj.get(cur) ?? []).filter((n) => n !== prev && !used.has(edgeKey(cur, n)));
+        const next = nexts.find((n) => n === start) ?? nexts[0];
+        if (!next) break;
+        used.add(edgeKey(cur, next));
+        prev = cur;
+        cur = next;
+      }
+      if (cur === start && loop.length >= 3) loops.push(loop);
+    }
+  }
+  if (!loops.length) return null;
+
+  const refLat = centerHint.lat;
+  const sorted = loops
+    .map((loop) => simplifyRing(loop))
+    .filter((loop) => loop.length >= 3)
+    .map((ring) => ({ ring, area: ringAreaKm2(ring, refLat) }))
+    .filter((l) => l.area > 1e-12)
+    .sort((a, b) => b.area - a.area);
+  if (!sorted.length) return null;
+
+  const samplePoints = (ring: LatLng[]): LatLng[] => {
+    const n = ring.length;
+    const count = Math.min(9, n);
+    const pts: LatLng[] = [];
+    for (let k = 0; k < count; k++) {
+      const i = Math.floor(((k + 0.5) * n) / count) % n;
+      const a = ring[i];
+      const b = ring[(i + 1) % n];
+      pts.push({ lat: (a.lat + b.lat) / 2, lng: (a.lng + b.lng) / 2 });
+    }
+    return pts;
+  };
+  const containsLoop = (outer: LatLng[], inner: LatLng[]): boolean => {
+    const pts = samplePoints(inner);
+    let inside = 0;
+    for (const p of pts) if (pointInRing(outer, p)) inside++;
+    return inside > pts.length / 2;
+  };
+
+  interface LoopEntry {
+    idx: number;
+    ring: LatLng[];
+    area: number;
+    depth: number;
+    parent: number | null;
+  }
+  const entries: LoopEntry[] = [];
+  for (const cur of sorted) {
+    const containers = entries.filter((e) => containsLoop(e.ring, cur.ring));
+    const depth = containers.length;
+    const parent =
+      depth % 2 === 1
+        ? containers
+            .filter((e) => e.depth === depth - 1)
+            .sort((a, b) => a.area - b.area)[0]?.idx ?? null
+        : null;
+    entries.push({ idx: entries.length, ring: cur.ring, area: cur.area, depth, parent });
+  }
+
+  const outers = entries.filter((e) => e.depth % 2 === 0);
+  if (!outers.length) return null;
+  const largestArea = Math.max(...outers.map((e) => e.area));
+  const equivalentRadiusKm = Math.sqrt(largestArea / Math.PI);
+  const maxDistanceKm = Math.max(35, 2.5 * equivalentRadiusKm);
+  let keptOuters = outers
+    .filter((e) => e.area >= largestArea * 0.005 && haversineMeters(ringCentroid(e.ring), centerHint) / 1000 <= maxDistanceKm)
+    .sort((a, b) => b.area - a.area);
+  if (!keptOuters.length) keptOuters = [outers.sort((a, b) => b.area - a.area)[0]];
+
+  const rings: BoundaryRing[] = keptOuters.map((e) => ({ outer: e.ring, holes: [] }));
+  const outerIndex = new Map(keptOuters.map((e, i) => [e.idx, i]));
+  for (const e of entries) {
+    if (e.depth % 2 !== 1 || e.parent === null) continue;
+    const target = outerIndex.get(e.parent);
+    if (target === undefined) continue;
+    // Drop tiny water/harbor holes; keep real enclaves (e.g. an excluded neighbouring town).
+    if (e.area < entries[e.parent].area * 0.001) continue;
+    rings[target].holes.push(e.ring);
+  }
+  return { rings, bounds: boundaryBounds(rings), areaKm2: boundaryAreaKm2(rings) };
+}
+
 /** Combine several OSM boundary relations (e.g. neighbouring towns) into one multi-polygon board. */
 export function combineBoundaries(parts: CityBoundary[]): CityBoundary | null {
   const rings = parts.flatMap((p) => p.rings);
