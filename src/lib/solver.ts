@@ -276,7 +276,7 @@ export async function computeAnswer(
       detail: `Hider is ${formatDistanceMeters(dH, units)} from the seekers (radar ${p.radiusLabel ?? formatDistanceMeters(R, units)}).`,
       negative: !yes,
       keep,
-      areaKeep: keep,
+      areaOp: { kind: "radar", center: { ...at }, radiusM: R, keepInside: yes },
     };
   }
 
@@ -297,7 +297,7 @@ export async function computeAnswer(
       detail: `Hider was ${formatDistanceMeters(dPrev, units)} away, now ${formatDistanceMeters(dNow, units)} away.`,
       negative: !hotter,
       keep,
-      areaKeep: keep,
+      areaOp: { kind: "thermometer", from: { ...from }, to: { ...at }, keepHotter: hotter },
     };
   }
 
@@ -320,7 +320,7 @@ export async function computeAnswer(
         : `Seekers: ${deg(at[axis])} · Hider: ${deg(hider[axis])}.`,
       negative: !same,
       keep,
-      areaKeep: keep,
+      areaOp: { kind: "coord", axis, floor: bS, same },
     };
   }
 

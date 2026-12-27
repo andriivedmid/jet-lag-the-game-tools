@@ -175,6 +175,12 @@ export interface PendingQuestion {
   };
 }
 
+/** Exact, serializable spatial rule for simple impossible-area cuts (rendered analytically). */
+export type AreaOp =
+  | { kind: "radar"; center: LatLng; radiusM: number; keepInside: boolean }
+  | { kind: "thermometer"; from: LatLng; to: LatLng; keepHotter: boolean }
+  | { kind: "coord"; axis: "lat" | "lng"; floor: number; same: boolean };
+
 export interface AnswerComputation {
   answer: string;
   label: string;
@@ -183,6 +189,8 @@ export interface AnswerComputation {
   keep: (lat: number, lng: number, index: number) => boolean;
   /** Coordinate-only version of keep used to grey out the impossible board area. */
   areaKeep?: (lat: number, lng: number) => boolean;
+  /** Exact area rule (radar circle / thermometer half-plane / coordinate band), rendered at high resolution. */
+  areaOp?: AreaOp;
   rewardOverride?: { draw: number; keep: number };
   dataNote?: string;
   /** Optional extra chop radius limitation is handled inside keep. */

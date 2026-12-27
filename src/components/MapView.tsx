@@ -103,8 +103,9 @@ export default function MapView() {
         boundary: config.boundary,
         possibleArea,
         areaGrid: AREA_GRID,
+        areaOps: board.areaOps,
       }),
-    [board.bounds, config.center.lat, config.center.lng, config.radiusKm, config.boundary, hasBoundary, possibleArea],
+    [board.bounds, config.center.lat, config.center.lng, config.radiusKm, config.boundary, hasBoundary, possibleArea, board.areaOps],
   );
   const remainingPct = board.total > 0 ? (board.remaining / board.total) * 100 : 0;
   const showHider = role === "hider" || phase === "ended";

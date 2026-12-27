@@ -215,15 +215,15 @@ describe("new game", () => {
 });
 
 describe("radar answers, stations and draws", () => {
-  it("records the impossible board area separately from station hiding zones", async () => {
+  it("records the exact area rule for radar separately from station hiding zones", async () => {
     start();
-    const before = useGame.getState().board!.areaMask;
-    expect(before).toBeTruthy();
+    expect(useGame.getState().board!.areaOps).toEqual([]);
     await askAndAnswer(def("standard", "small", "radar", "1 mi"));
-    const after = useGame.getState().board!.areaMask;
-    expect(after).not.toBe(before);
-    const cells = decodeMask(after!);
-    expect(cells.some((v) => v === 0)).toBe(true); // area outside the radar circle is impossible
+    const ops = useGame.getState().board!.areaOps!;
+    expect(ops).toHaveLength(1);
+    expect(ops[0].kind).toBe("radar");
+    // The raster area mask stays untouched for simple exact rules (rendered analytically).
+    const cells = decodeMask(useGame.getState().board!.areaMask!);
     expect(cells.some((v) => v === 1)).toBe(true);
   });
 

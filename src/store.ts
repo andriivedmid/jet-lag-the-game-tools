@@ -4,6 +4,7 @@ import type {
   ActiveCurse,
   AdminDivisionPreview,
   AnswerComputation,
+  AreaOp,
   Bounds,
   CardDef,
   Category,
@@ -65,6 +66,8 @@ export interface BoardState {
   mask: string;
   /** Base64 grid bytes (AREA_GRID²) over bounds: 1 = still possible area, 0 = ruled out. */
   areaMask?: string;
+  /** High-resolution exact area rules (radar circles, thermometer half-planes, coordinate bands). */
+  areaOps?: AreaOp[];
   /** Number of possible stations remaining. */
   remaining: number;
   /** Total number of stations inside the board. */
@@ -447,6 +450,7 @@ export const useGame = create<GameStore>()(
             stations: inside,
             mask: encodeMask(cells),
             areaMask: openAreaMask(),
+            areaOps: [],
             remaining: total,
             total,
           },
@@ -612,6 +616,7 @@ export const useGame = create<GameStore>()(
           }
           const remaining = curBoard.remaining - eliminated;
           const areaMask = computed.areaKeep ? applyAreaKeep(curBoard.areaMask, curBoard.bounds, computed.areaKeep) : curBoard.areaMask;
+          const areaOps = computed.areaOp ? [...(curBoard.areaOps ?? []), computed.areaOp] : curBoard.areaOps;
 
           const active = cur.activeCurses.map((c) => ({ ...c }));
           const flags = { ...cur.flags };
@@ -704,7 +709,7 @@ export const useGame = create<GameStore>()(
           };
 
           set({
-            board: { ...curBoard, mask: encodeMask(maskBytes), areaMask, remaining },
+            board: { ...curBoard, mask: encodeMask(maskBytes), areaMask, areaOps, remaining },
             pendingQuestion: null,
             draws,
             deck,
@@ -1036,7 +1041,7 @@ export const useGame = create<GameStore>()(
           atSec: s.elapsedSec,
         };
         set({
-          board: { ...s.board, mask: encodeMask(cells), areaMask: openAreaMask(), remaining: total },
+          board: { ...s.board, mask: encodeMask(cells), areaMask: openAreaMask(), areaOps: [], remaining: total },
           phase: "seeking",
           moveFromStationId: null,
           clockRunning: true,

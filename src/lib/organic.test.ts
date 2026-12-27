@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { TransitStation } from "../types";
-import { buildCutGeometry, buildOrganicGeometry, chaikin, extractContours } from "./organic";
+import { buildCutGeometry, buildImpossibleAreaRings, buildOrganicGeometry, chaikin, extractContours } from "./organic";
+import { boundsFor } from "./geo";
 
 function fillRect(n: number, x0: number, y0: number, x1: number, y1: number): Uint8Array {
   const a = new Uint8Array(n * n);
@@ -97,6 +98,29 @@ describe("zones geometry", () => {
     expect(cut.coverage).toBeGreaterThan(0);
     expect(cut.coverage).toBeLessThan(deadOnly.coverage); // overlap with the alive station's zone is not cut
     expect(cut.rings.length).toBeGreaterThan(0);
+  });
+
+  it("renders radar impossible areas from the exact circle rule at high resolution", () => {
+    const bounds = boundsFor(center, 2.5);
+    const empty = buildImpossibleAreaRings({ bounds, center, radiusKm: 2.5, areaOps: [] });
+    expect(empty.rings).toHaveLength(0);
+    expect(empty.grid).toBe(1024);
+    // Radar No: inside the 1-mile circle is impossible; outside (within the board) is possible.
+    const outside = buildImpossibleAreaRings({
+      bounds,
+      center,
+      radiusKm: 2.5,
+      areaOps: [{ kind: "radar", center, radiusM: 1609.344, keepInside: false }],
+    });
+    expect(outside.rings.length).toBeGreaterThan(0);
+    // Radar Yes: the board outside the circle is impossible.
+    const inside = buildImpossibleAreaRings({
+      bounds,
+      center,
+      radiusKm: 2.5,
+      areaOps: [{ kind: "radar", center, radiusM: 1609.344, keepInside: true }],
+    });
+    expect(inside.rings.length).toBeGreaterThan(0);
   });
 
   it("reports full coverage when large zones blanket the whole circle", () => {
