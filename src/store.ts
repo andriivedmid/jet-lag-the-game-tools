@@ -414,7 +414,7 @@ export const useGame = create<GameStore>()(
           config: { ...config, transitTypes, playMode },
           phase: "seeking",
           endgame: null,
-          role: playMode === "play" && config.playRole === "hider" ? "hider" : "seeker",
+          role: (playMode === "play" || playMode === "try") && config.playRole === "hider" ? "hider" : "seeker",
           autoAnswer: resolvedAutoAnswer,
           board: {
             bounds,
@@ -482,8 +482,9 @@ export const useGame = create<GameStore>()(
 
       setRole: (role) => {
         const s = get();
-        // Play mode locks each device to its chosen side (Seeker or Hider).
-        if ((s.config?.playMode ?? "sandbox") === "play") return;
+        // Play and Try are two-device modes: each device stays on its chosen side.
+        const mode = s.config?.playMode ?? "sandbox";
+        if (mode === "play" || mode === "try") return;
         set({ role, pickMode: null });
       },
       setAutoAnswer: (v) => {
@@ -848,7 +849,9 @@ export const useGame = create<GameStore>()(
             busy: null,
             mapPreview: null,
             ...(tryPenaltyMin > 0 ? { elapsedSec: cur.elapsedSec + tryPenaltyMin * 60 } : {}),
-            ...(draws.length > 0 && cur.autoAnswer ? { role: "hider" as Role } : {}),
+            // Only Sandbox auto-switches devices to the hider to manage the draw; Play and
+            // Try are two-device modes where the hider's own device picks the cards.
+            ...(draws.length > 0 && cur.autoAnswer && (cfg.playMode ?? "sandbox") === "sandbox" ? { role: "hider" as Role } : {}),
           });
           return true;
         } catch (err) {

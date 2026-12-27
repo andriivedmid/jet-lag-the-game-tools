@@ -12,9 +12,9 @@ export const PLAY_MODE_META: Record<
   },
   try: {
     name: "Try",
-    kicker: "Solo practice with the clock",
-    blurb: "Same as Play, but instant answers are on and every auto-answered question adds time to the round clock (10 min Small/Medium, 20 min Large). Moving the seekers adds your real travel time from Google Maps or manual entry.",
-    points: ["Instant answers ON", "+10 / +10 / +20 min per answer", "Real travel time added when seekers move"],
+    kicker: "Two-device practice with the clock",
+    blurb: "Still two people with fixed Seeker/Hider devices and a lobby, like Play — but instant answers are on: every auto-answered question adds time to the round clock (10 min Small/Medium, 20 min Large), and moving the seekers adds your real travel time.",
+    points: ["Two people · lobby · fixed roles", "Instant answers ON · +10/+10/+20 min", "Real travel time added when seekers move"],
   },
   sandbox: {
     name: "Sandbox",
