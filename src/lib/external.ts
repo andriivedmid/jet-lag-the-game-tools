@@ -709,7 +709,31 @@ export function adminAreaKey(area: AdminArea | null): string {
   return area ? `${area.level}|${area.name}` : "none";
 }
 
+// Persistent browser cache for admin lookups (localStorage; cookies are far too small
+// for station hierarchies and boundary polygons). All failures are non-fatal.
+const ADMIN_STORAGE_PREFIX = "hsc-admin-v1";
+function adminStorageGetMap<T>(name: string): Record<string, T> {
+  try {
+    if (typeof localStorage === "undefined") return {};
+    const raw = localStorage.getItem(`${ADMIN_STORAGE_PREFIX}:${name}`);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, T> | null;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+function adminStorageSet(name: string, value: unknown): void {
+  try {
+    if (typeof localStorage === "undefined") return;
+    localStorage.setItem(`${ADMIN_STORAGE_PREFIX}:${name}`, JSON.stringify(value));
+  } catch {
+    // Quota exceeded or private-mode storage — the in-memory cache still works.
+  }
+}
+
 const pointAdminCache = new Map<string, Promise<AdminArea[]>>();
+const persistedPointAdmins = adminStorageGetMap<AdminArea[]>("point");
 
 export function clearAdminCaches(): void {
   stationAdminCache.clear();
@@ -722,6 +746,12 @@ export async function fetchPointAdmins(p: LatLng): Promise<AdminArea[]> {
   const key = `${p.lat.toFixed(5)},${p.lng.toFixed(5)}`;
   const existing = pointAdminCache.get(key);
   if (existing) return existing;
+  const saved = persistedPointAdmins[key];
+  if (Array.isArray(saved) && saved.length) {
+    const hit = Promise.resolve(saved);
+    pointAdminCache.set(key, hit);
+    return hit;
+  }
   const query = `[out:json][timeout:25];is_in(${p.lat.toFixed(6)},${p.lng.toFixed(6)})->.areas;area.areas${ADMIN_FILTER};out tags;`;
   const promise = runOverpass(query, 20000, { nonEmpty: true })
     .then((elements) => {
@@ -736,6 +766,12 @@ export async function fetchPointAdmins(p: LatLng): Promise<AdminArea[]> {
         if (seen.has(k)) continue;
         seen.add(k);
         areas.push({ level, id, name: tags.name || tags["name:en"] || `Area ${id}` });
+      }
+      if (areas.length) {
+        persistedPointAdmins[key] = areas;
+        const keys = Object.keys(persistedPointAdmins);
+        while (keys.length > 80) delete persistedPointAdmins[keys.shift()!];
+        adminStorageSet("point", persistedPointAdmins);
       }
       return areas;
     })
@@ -762,6 +798,36 @@ interface AdminDivisionGeometry {
 const stationAdminCache = new Map<string, Promise<Array<AdminArea[] | null>>>();
 const adminDivisionCache = new Map<string, AdminDivisionGeometry>();
 const adminScanCache = new Map<string, Promise<string[]>>();
+const persistedStationAdmins = adminStorageGetMap<Array<AdminArea[] | null>>("station");
+const persistedDivisions = adminStorageGetMap<AdminDivisionGeometry>("division");
+for (const [id, geo] of Object.entries(persistedDivisions)) {
+  if (
+    geo &&
+    geo.area &&
+    typeof geo.area.id === "string" &&
+    typeof geo.area.name === "string" &&
+    typeof geo.area.level === "number" &&
+    Array.isArray(geo.rings) &&
+    geo.bounds &&
+    typeof geo.bounds.south === "number"
+  ) {
+    adminDivisionCache.set(id, geo);
+  }
+}
+
+function persistAdminDivisions(ids: string[]): void {
+  let changed = false;
+  for (const id of ids) {
+    const geo = adminDivisionCache.get(id);
+    if (!geo) continue;
+    persistedDivisions[id] = geo;
+    changed = true;
+  }
+  if (!changed) return;
+  const keys = Object.keys(persistedDivisions);
+  while (keys.length > 80) delete persistedDivisions[keys.shift()!];
+  adminStorageSet("division", persistedDivisions);
+}
 
 function areaIdFromRelationId(relId: number): string {
   return String(3_600_000_000 + relId);
@@ -804,7 +870,9 @@ async function scanAdminDivisions(bounds: Bounds, centerHint: LatLng): Promise<s
           const id = ingestAdminRelation(el, centerHint);
           if (id) ids.push(id);
         }
-        return [...new Set(ids)];
+        const unique = [...new Set(ids)];
+        persistAdminDivisions(unique);
+        return unique;
       })
       .catch((err) => {
         adminScanCache.delete(key);
@@ -828,7 +896,12 @@ export async function fetchAdminGeometries(areas: AdminArea[], centerHint: LatLn
     const relPart = relIds.length === 1 ? `rel(${relIds[0]});` : `(${relIds.map((id) => `rel(${id});`).join("")});`;
     const query = `[out:json][timeout:45];${relPart}out geom;`;
     const elements = await runOverpass(query, 45000, { nonEmpty: true });
-    for (const el of elements) ingestAdminRelation(el, centerHint);
+    const added: string[] = [];
+    for (const el of elements) {
+      const id = ingestAdminRelation(el, centerHint);
+      if (id) added.push(id);
+    }
+    if (added.length) persistAdminDivisions([...new Set(added)]);
   }
   const out: Record<string, BoundaryRing[]> = {};
   for (const a of wanted) out[a.id] = adminDivisionCache.get(a.id)?.rings ?? [];
@@ -844,17 +917,72 @@ function boundsCenter(b: Bounds): LatLng {
  * Returns an array aligned with `stations`; unknown entries are null (never eliminated).
  */
 export async function fetchStationAdmins(stations: TransitStation[], bounds: Bounds, force = false): Promise<Array<AdminArea[] | null>> {
-  const key = `${boundsKey(bounds)}|${stations.length}|${stations[0]?.id ?? ""}`;
-  if (force) stationAdminCache.delete(key);
+  const key = `${boundsKey(bounds)}|${stations.length}|${stations[0]?.id ?? ""}|${stations[stations.length - 1]?.id ?? ""}`;
+  if (force) {
+    stationAdminCache.delete(key);
+    delete persistedStationAdmins[key];
+    adminStorageSet("station", persistedStationAdmins);
+  }
   let promise = stationAdminCache.get(key);
   if (!promise) {
-    promise = fetchStationAdminsUncached(stations, bounds).catch((err) => {
-      stationAdminCache.delete(key);
-      throw err;
-    });
+    const saved = persistedStationAdmins[key];
+    if (Array.isArray(saved)) {
+      promise = Promise.resolve(saved);
+    } else {
+      promise = fetchStationAdminsUncached(stations, bounds)
+        .then((result) => {
+          persistedStationAdmins[key] = result;
+          const keys = Object.keys(persistedStationAdmins);
+          while (keys.length > 2) delete persistedStationAdmins[keys.shift()!];
+          adminStorageSet("station", persistedStationAdmins);
+          return result;
+        })
+        .catch((err) => {
+          stationAdminCache.delete(key);
+          throw err;
+        });
+    }
     stationAdminCache.set(key, promise);
   }
   return promise;
+}
+
+/**
+ * Warm every administrative lookup needed for admin questions as soon as a round starts:
+ * station hierarchies, the seekers' hierarchy and the map-highlight polygons for each rank.
+ * Results are cached in memory and persisted to browser storage, so the first admin
+ * question is usually instant.
+ */
+export async function prefetchAdminData(stations: TransitStation[], bounds: Bounds, seeker: LatLng, center: LatLng): Promise<void> {
+  try {
+    const [stationAdmins, seekerAreas] = await Promise.all([fetchStationAdmins(stations, bounds), fetchPointAdmins(seeker)]);
+    const byRank = new Map<number, Map<string, AdminArea>>();
+    const add = (rank: number, area: AdminArea | null) => {
+      if (!area) return;
+      let map = byRank.get(rank);
+      if (!map) {
+        map = new Map();
+        byRank.set(rank, map);
+      }
+      const k = adminAreaKey(area);
+      if (!map.has(k)) map.set(k, area);
+    };
+    for (let rank = 1; rank <= 4; rank++) {
+      add(rank, adminDivisionFor(seekerAreas, rank));
+      for (const hierarchy of stationAdmins) add(rank, hierarchy ? adminDivisionFor(hierarchy, rank) : null);
+    }
+    for (const map of byRank.values()) {
+      const areas = [...map.values()];
+      if (!areas.length) continue;
+      try {
+        await fetchAdminGeometries(areas, center);
+      } catch {
+        // Keep warming the other ranks; this one can retry when a question needs it.
+      }
+    }
+  } catch {
+    // Background prefetch is best-effort; QuestionComposer still fetches on demand.
+  }
 }
 
 async function fetchStationAdminsUncached(stations: TransitStation[], bounds: Bounds): Promise<Array<AdminArea[] | null>> {

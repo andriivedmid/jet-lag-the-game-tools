@@ -482,7 +482,7 @@ export default function QuestionComposer({ def }: { def: QuestionDef }) {
               <LoaderCircle size={16} className="spin" />
               <span>
                 {adminState.loading || !adminDataReady
-                  ? `Looking up administrative boundaries from OpenStreetMap for all ${board.stations.length} stations and the seekers' spot… (first time can take ~15 s)`
+                  ? `Preparing administrative boundaries for all ${board.stations.length} stations and the seekers' spot… (preloaded in the background and saved in this browser)`
                   : `Lighting up ${adminDivisions.length} administrative division${adminDivisions.length === 1 ? "" : "s"} on the map…`}
               </span>
             </>
