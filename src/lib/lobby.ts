@@ -1,13 +1,16 @@
 import { create } from "zustand";
-import Peer, { type DataConnection } from "peerjs";
+import mqtt, { type MqttClient } from "mqtt";
 import { useGame } from "../store";
 import type { GameStore } from "../store";
 import type { Role } from "../types";
 
 /**
- * Peer-to-peer Play lobby: the host starts a Play round, opens a room code and shares the
- * invite link; the other player joins from their own browser/device as the opposite role.
- * Both stores stay in sync over a PeerJS WebRTC data channel (public PeerJS signalling).
+ * Lobby transport for the two-device Play/Try modes.
+ *
+ * Messages go through a public MQTT-over-WebSocket broker (no WebRTC NAT traversal, no
+ * peer-to-peer connection to hang on "connecting"). The room code deterministically picks
+ * the broker, so both devices meet on the same topic. Host snapshots are retained by the
+ * broker, so a joining guest immediately receives the current game.
  */
 
 type LobbyMode = "host" | "guest";
@@ -28,14 +31,19 @@ export const useLobby = create<LobbyState>(() => ({
   error: null,
 }));
 
-const PEER_PREFIX = "hsc-play-v1-";
+const BROKERS = ["wss://broker.emqx.io:8084/mqtt", "wss://broker.hivemq.com:8884/mqtt", "wss://test.mosquitto.org:8081/mqtt"];
+const TOPIC_PREFIX = "hsc/play/v1/";
 const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
-let peer: Peer | null = null;
-let connections: DataConnection[] = [];
+let client: MqttClient | null = null;
+let activeTopic = "";
+let activeBroker = "";
+let myClientId = "";
 let applyingRemote = false;
 let sendTimer: ReturnType<typeof setTimeout> | null = null;
+let sendChain: Promise<void> = Promise.resolve();
 let lastSent = "";
+let joinTimeout: ReturnType<typeof setTimeout> | null = null;
 
 type SharedState = Pick<
   GameStore,
@@ -109,28 +117,82 @@ function makeCode(): string {
   return code;
 }
 
-function resetLobby(error: string | null = null): void {
-  for (const c of connections) {
-    try {
-      c.close();
-    } catch {
-      // ignore
+function makeClientId(): string {
+  return `hsc_${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36)}`;
+}
+
+function codeHash(code: string): number {
+  let h = 0;
+  for (let i = 0; i < code.length; i++) h = (h * 31 + code.charCodeAt(i)) >>> 0;
+  return h;
+}
+
+function brokerFor(code: string): string {
+  return BROKERS[codeHash(code) % BROKERS.length];
+}
+
+/** Gzip+base64 payloads keep large board snapshots well under broker packet limits. */
+async function encodeMessage(msg: unknown): Promise<string> {
+  const json = JSON.stringify(msg);
+  if (typeof CompressionStream === "undefined" || typeof btoa === "undefined") return `j:${json}`;
+  try {
+    const stream = new Blob([json]).stream().pipeThrough(new CompressionStream("gzip"));
+    const buf = await new Response(stream).arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    let binary = "";
+    const CHUNK = 0x8000;
+    for (let i = 0; i < bytes.length; i += CHUNK) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
     }
+    return `z:${btoa(binary)}`;
+  } catch {
+    return `j:${json}`;
   }
-  connections = [];
-  if (peer) {
-    try {
-      peer.destroy();
-    } catch {
-      // ignore
-    }
-    peer = null;
+}
+
+async function decodeMessage(payload: string): Promise<unknown> {
+  const text = typeof payload === "string" ? payload : String(payload);
+  if (text.startsWith("j:")) return JSON.parse(text.slice(2));
+  if (text.startsWith("z:") && typeof DecompressionStream !== "undefined") {
+    const binary = atob(text.slice(2));
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
+    return JSON.parse(await new Response(stream).text());
   }
+  return JSON.parse(text);
+}
+
+function clearTimers(): void {
   if (sendTimer) {
     clearTimeout(sendTimer);
     sendTimer = null;
   }
+  if (joinTimeout) {
+    clearTimeout(joinTimeout);
+    joinTimeout = null;
+  }
+}
+
+function resetLobby(error: string | null = null): void {
+  clearTimers();
+  const oldClient = client;
+  const oldTopic = activeTopic;
+  const wasHost = useLobby.getState().mode === "host";
+  client = null;
+  activeTopic = "";
+  activeBroker = "";
   lastSent = "";
+  sendChain = Promise.resolve();
+  if (oldClient) {
+    try {
+      // Clear the retained host snapshot so a future guest doesn't receive a stale game.
+      if (wasHost && oldTopic && oldClient.connected) oldClient.publish(oldTopic, "", { retain: true, qos: 1 });
+      oldClient.end(true);
+    } catch {
+      // ignore
+    }
+  }
   useLobby.setState({
     mode: null,
     code: null,
@@ -140,158 +202,226 @@ function resetLobby(error: string | null = null): void {
   });
 }
 
-function broadcastShared(force = false): void {
-  const lobby = useLobby.getState();
-  if (!lobby.mode || !peer) return;
-  const open = connections.filter((c) => c.open);
-  if (!open.length) return;
-  const snap = sharedSnapshot();
-  const json = JSON.stringify(snap);
-  if (!force && json === lastSent) return;
-  lastSent = json;
-  for (const c of open) {
-    try {
-      c.send({ type: "state", state: snap });
-    } catch {
-      // Delivered again on the next change/reconnect if the channel is unavailable.
-    }
-  }
+function hostRole(): Role {
+  return useGame.getState().config?.playRole === "hider" ? "hider" : "seeker";
 }
 
-function scheduleBroadcast(): void {
+function publishCurrent(retain: boolean): void {
+  const lobby = useLobby.getState();
+  if (!lobby.mode || !client) return;
+  const snap = sharedSnapshot();
+  const json = JSON.stringify(snap);
+  if (!retain && json === lastSent) return; // host retained snapshots are always refreshed
+  lastSent = json;
+  const msg =
+    lobby.mode === "host"
+      ? { type: "state", from: myClientId, hostRole: hostRole(), state: snap }
+      : { type: "update", from: myClientId, state: snap };
+  const myClient = client;
+  const topic = activeTopic;
+  sendChain = sendChain
+    .then(async () => {
+      const payload = await encodeMessage(msg);
+      if (client === myClient && myClient.connected) {
+        myClient.publish(topic, payload, { qos: 1, retain });
+      }
+    })
+    .catch(() => {
+      // ignore transient send errors; the next state change sends a fresh snapshot
+    });
+}
+
+function scheduleBroadcast(force = false): void {
   if (sendTimer) return;
   sendTimer = setTimeout(() => {
     sendTimer = null;
-    broadcastShared();
+    if (force) lastSent = "";
+    publishCurrent(useLobby.getState().mode === "host");
   }, 40);
 }
 
-function applyRemoteState(remote: Partial<SharedState>): void {
+function applyRemoteState(remote: Partial<SharedState>, isHost: boolean): void {
   const local = useGame.getState();
-  // Role and transient UI state are per-device; everything else follows the shared room.
-  const localOnly = {
-    role: local.role,
-    busy: null,
-    pickMode: null,
-    mapPreview: null,
-    selectedDefId: null,
-    selectedCategory: null,
-    customDistance: local.customDistance,
-    toasts: local.toasts,
-  };
+  const hostStateRole: Role = remote.config?.playRole === "hider" ? "hider" : "seeker";
+  const nextRole: Role = isHost ? local.role : hostStateRole === "seeker" ? "hider" : "seeker";
+  const nextAuto = isHost ? local.autoAnswer : remote.config?.playMode === "try";
   applyingRemote = true;
   try {
-    useGame.setState({ ...remote, ...localOnly } as Partial<GameStore>);
+    useGame.setState({
+      ...remote,
+      role: nextRole,
+      autoAnswer: nextAuto,
+      // Per-device UI state never comes from the other side.
+      busy: null,
+      pickMode: null,
+      mapPreview: null,
+      selectedDefId: null,
+      selectedCategory: null,
+      customDistance: local.customDistance,
+      toasts: local.toasts,
+    } as Partial<GameStore>);
   } finally {
     applyingRemote = false;
   }
 }
 
-function attachConnection(conn: DataConnection, isHost: boolean): void {
-  conn.on("open", () => {
-    if (!connections.includes(conn)) connections.push(conn);
-    if (isHost) {
-      useLobby.setState({ status: "connected", connected: true, error: null });
-      lastSent = "";
-      broadcastShared(true);
-    } else {
-      useLobby.setState({ status: "connected", connected: true, error: null });
+async function onMessage(topic: string, payload: Uint8Array | string): Promise<void> {
+  if (topic !== activeTopic) return;
+  const lobby = useLobby.getState();
+  if (!lobby.mode) return;
+  type LobbyMsg = { type?: string; from?: string; state?: SharedState };
+  let msg: LobbyMsg | null = null;
+  try {
+    msg = (await decodeMessage(typeof payload === "string" ? payload : new TextDecoder().decode(payload))) as LobbyMsg;
+  } catch {
+    return;
+  }
+  if (!msg || msg.from === myClientId) return;
+
+  if (lobby.mode === "guest") {
+    if (msg.type !== "state" || !msg.state) return;
+    applyRemoteState(msg.state, false);
+    if (joinTimeout) {
+      clearTimeout(joinTimeout);
+      joinTimeout = null;
     }
-  });
-  conn.on("data", (raw: unknown) => {
-    const msg = raw as { type?: string; state?: SharedState } | null;
-    if (!msg || msg.type !== "state" || !msg.state) return;
-    if (!isHost) {
-      // Guest joins the host's game as the opposite side. Only the host's chosen role is in
-      // config.playRole; the guest's local role is not synced back.
-      const hostRole: Role = msg.state.config?.playRole === "hider" ? "hider" : "seeker";
-      const guestRole: Role = hostRole === "seeker" ? "hider" : "seeker";
-      applyingRemote = true;
-      try {
-        useGame.setState({
-          ...msg.state,
-          role: guestRole,
-          autoAnswer: msg.state.config?.playMode === "try",
-          busy: null,
-          pickMode: null,
-          mapPreview: null,
-          selectedDefId: null,
-          selectedCategory: null,
-          toasts: useGame.getState().toasts,
-        } as Partial<GameStore>);
-      } finally {
-        applyingRemote = false;
+    useLobby.setState({ status: "connected", connected: true, error: null });
+    // Clean the invite parameter so returning to setup later doesn't auto-rejoin the old room.
+    try {
+      const url = new URL(window.location.href);
+      if (url.searchParams.has("lobby")) {
+        url.searchParams.delete("lobby");
+        window.history.replaceState({}, "", url.toString());
       }
-      lastSent = JSON.stringify(msg.state);
-      // Clean the invite parameter so returning to setup later doesn't auto-rejoin the old room.
+    } catch {
+      // ignore
+    }
+    return;
+  }
+
+  // Host
+  if (msg.type === "hello") {
+    useLobby.setState({ status: "connected", connected: true, error: null });
+    // Reply immediately with the current retained snapshot.
+    scheduleBroadcast(true);
+    return;
+  }
+  if (msg.type === "update" && msg.state) {
+    useLobby.setState({ status: "connected", connected: true, error: null });
+    applyRemoteState(msg.state, true);
+    // Refresh the retained snapshot so later joins/refreshes see the guest's latest state.
+    scheduleBroadcast(true);
+  }
+}
+
+function connectBroker(code: string, onReady: (c: MqttClient) => void, onFailure: (message: string) => void): void {
+  const broker = brokerFor(code);
+  activeBroker = broker;
+  myClientId = makeClientId();
+  activeTopic = `${TOPIC_PREFIX}${code}`;
+  let settled = false;
+  let c: MqttClient;
+  try {
+    c = mqtt.connect(broker, {
+      clientId: myClientId,
+      clean: true,
+      reconnectPeriod: 0,
+      connectTimeout: 10000,
+      keepalive: 30,
+      protocolVersion: 4,
+    });
+  } catch (err) {
+    onFailure(err instanceof Error ? err.message : "Could not start lobby connection.");
+    return;
+  }
+  client = c;
+  const fail = (message: string) => {
+    if (settled) return;
+    settled = true;
+    clearTimers();
+    const cur = useLobby.getState();
+    if (cur.mode && client === c) {
       try {
-        const url = new URL(window.location.href);
-        if (url.searchParams.has("lobby")) {
-          url.searchParams.delete("lobby");
-          window.history.replaceState({}, "", url.toString());
-        }
+        c.end(true);
       } catch {
         // ignore
       }
-    } else {
-      applyRemoteState(msg.state);
+      if (client === c) client = null;
+      useLobby.setState({ status: "error", connected: false, error: message });
     }
-  });
-  conn.on("close", () => {
-    connections = connections.filter((c) => c !== conn);
-    if (useLobby.getState().mode === "host" && !connections.some((c) => c.open)) {
-      useLobby.setState({ status: "waiting", connected: false });
-    } else if (useLobby.getState().mode === "guest") {
-      useLobby.setState({ status: "error", connected: false, error: "Host disconnected from the lobby." });
+  };
+  c.on("connect", () => {
+    if (settled || client !== c) return;
+    settled = true;
+    if (joinTimeout) {
+      clearTimeout(joinTimeout);
+      joinTimeout = null;
     }
+    c.subscribe(activeTopic, { qos: 1 }, (err) => {
+      if (err) {
+        if (client === c) {
+          client = null;
+          useLobby.setState({ status: "error", connected: false, error: "Could not subscribe to the lobby channel." });
+        }
+        return;
+      }
+      onReady(c);
+    });
   });
-  conn.on("error", () => {
-    // The close handler updates the visible state.
+  c.on("message", (topic: string, payload: Uint8Array | string) => {
+    void onMessage(topic, payload);
   });
-}
-
-/** Host a Play round: creates a room code and waits for the other device to join. */
-export function hostLobby(): void {
-  const current = useLobby.getState();
-  if (current.mode === "host" && peer && !peer.destroyed) return;
-  resetLobby();
-  const code = makeCode();
-  useLobby.setState({ mode: "host", code, status: "starting", connected: false, error: null });
-  const roomPeer = new Peer(`${PEER_PREFIX}${code}`);
-  peer = roomPeer;
-  roomPeer.on("open", () => {
-    useLobby.setState({ status: "waiting" });
+  c.on("error", (err: Error) => {
+    fail(`Lobby connection failed: ${err?.message ?? "network error"}. Check your connection and retry.`);
   });
-  roomPeer.on("connection", (conn) => {
-    attachConnection(conn, true);
-  });
-  roomPeer.on("error", (err) => {
-    if (useLobby.getState().mode !== "host") return;
-    const type = (err as { type?: string }).type;
-    if (type === "unavailable-id" && useLobby.getState().status === "starting") {
-      // Extremely unlikely code collision — try another code once.
-      resetLobby();
-      hostLobby();
+  c.on("close", () => {
+    if (client !== c) return;
+    const cur = useLobby.getState();
+    if (!cur.mode) return;
+    if (!settled) {
+      fail("Lobby connection closed before connecting. Retry.");
       return;
     }
+    client = null;
     useLobby.setState({
       status: "error",
       connected: false,
-      error: type === "peer-unavailable" ? "Lobby service unavailable." : `Lobby error: ${type ?? err.message ?? "connection failed"}`,
+      error: cur.connected ? "Lobby connection lost. Retry or rejoin." : "Lobby connection closed. Retry.",
     });
   });
-  roomPeer.on("disconnected", () => {
-    if (useLobby.getState().mode === "host" && !roomPeer.destroyed) {
-      try {
-        roomPeer.reconnect();
-      } catch {
-        // ignore
-      }
-    }
-  });
+  // Hard handshake timeout so the UI never sits on "connecting…" forever.
+  joinTimeout = setTimeout(() => {
+    fail("Lobby connection timed out. Check your internet connection and retry.");
+  }, 12000);
 }
 
-/** Join a friend's Play lobby by room code (the host must already have started the round). */
+/** Host a Play/Try round: creates a room code and waits for the other device. */
+export function hostLobby(): void {
+  const current = useLobby.getState();
+  if (current.mode === "host" && current.code && client) return;
+  resetLobby();
+  const code = makeCode();
+  useLobby.setState({ mode: "host", code, status: "starting", connected: false, error: null });
+  connectBroker(
+    code,
+    () => {
+      if (joinTimeout) {
+        clearTimeout(joinTimeout);
+        joinTimeout = null;
+      }
+      if (useLobby.getState().mode !== "host") return;
+      useLobby.setState({ status: "waiting", connected: false, error: null });
+      // Publish the retained host snapshot immediately; guests get it the moment they subscribe.
+      scheduleBroadcast(true);
+    },
+    (message) => {
+      const cur = useLobby.getState();
+      if (cur.mode === "host") useLobby.setState({ status: "error", connected: false, error: message });
+    },
+  );
+}
+
+/** Join a host's Play/Try lobby by room code (host must already have started the round). */
 export function joinLobby(rawCode: string): void {
   const code = rawCode.trim().toUpperCase();
   if (code.length < 4) {
@@ -300,24 +430,32 @@ export function joinLobby(rawCode: string): void {
   }
   resetLobby();
   useLobby.setState({ mode: "guest", code, status: "joining", connected: false, error: null });
-  const guestPeer = new Peer();
-  peer = guestPeer;
-  const connect = () => {
-    const conn = guestPeer.connect(`${PEER_PREFIX}${code}`, { reliable: true });
-    attachConnection(conn, false);
-  };
-  guestPeer.on("open", connect);
-  guestPeer.on("error", (err) => {
-    if (useLobby.getState().mode !== "guest") return;
-    const type = (err as { type?: string }).type;
-    useLobby.setState({
-      status: "error",
-      connected: false,
-      error:
-        type === "peer-unavailable"
-          ? `No lobby found with code ${code}. Make sure the host has started a Play round and shared the right code.`
-          : `Could not join lobby: ${type ?? err.message ?? "connection failed"}`,
-    });
+  connectBroker(
+    code,
+    (c) => {
+      if (useLobby.getState().mode !== "guest") return;
+      // Ask the host to (re)publish its retained state, and keep a hard timeout for a reply.
+      c.publish(activeTopic, JSON.stringify({ type: "hello", from: myClientId }), { qos: 1 });
+      joinTimeout = setTimeout(() => {
+        if (useLobby.getState().mode === "guest" && useLobby.getState().status !== "connected") {
+          failJoin(code);
+        }
+      }, 12000);
+    },
+    (message) => {
+      const cur = useLobby.getState();
+      if (cur.mode === "guest") useLobby.setState({ status: "error", connected: false, error: message });
+    },
+  );
+}
+
+function failJoin(code: string): void {
+  const cur = useLobby.getState();
+  if (cur.mode !== "guest") return;
+  useLobby.setState({
+    status: "error",
+    connected: false,
+    error: `No response from lobby ${code}. Make sure the host has started a Play/Try round and is still online.`,
   });
 }
 
@@ -334,7 +472,7 @@ export function lobbyInviteLink(code: string): string {
 // Broadcast every shared game change (coalesced to one message per tick).
 useGame.subscribe((state, prev) => {
   if (applyingRemote) return;
-  if (!useLobby.getState().mode) return;
+  if (!useLobby.getState().mode || !client) return;
   let changed = false;
   for (const key of SHARED_KEYS) {
     if (state[key] !== prev[key]) {
