@@ -29,6 +29,7 @@ import type { AdminArea, AdminDivisionPreview, QuestionDef } from "../types";
 import type { BoundaryRing } from "../lib/boundary";
 import { formatCoord, formatDistanceMeters, haversineMeters } from "../lib/geo";
 import { pendingUsesManualInput, rewardPreviewLines } from "../lib/solver";
+import AnswerOptions from "./AnswerOptions";
 
 export default function QuestionComposer({ def }: { def: QuestionDef }) {
   const config = useGame((s) => s.config)!;
@@ -419,6 +420,7 @@ export default function QuestionComposer({ def }: { def: QuestionDef }) {
           ))}
         </div>
         {def.description && <p className="photo-desc">{def.description}</p>}
+        <AnswerOptions pending={pending} adminSeekerName={adminSeekerArea?.name ?? null} />
       </div>
 
       {def.kind === "radar" && def.custom && (

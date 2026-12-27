@@ -90,6 +90,7 @@ The seeker panel presents the full official question menu for the chosen mode an
 
 - **Repeat pricing (Standard):** asking the same question again pays the full reward once per repeat (2nd ask = twice, 3rd = three times, queued as separate reward draws).
 - **No-repeat cycle (Expert):** a question cannot be repeated until every question in its category (for that game size) has been asked; the cycle then resets. Vetoed and randomized originals do not count.
+- **Possible-answer previews:** every question composer (and the waiting-for-hider card) shows a “Possible answers” preview explaining each answer the hider can give — e.g. **Higher / Lower / Equal** for wind speed and other weather readings, **Yes / No** (same/different feature) for matching, **Closer / Further** for measuring, **Named … / Outside reach / Null** for Tentacles, and **Yes, it stops there / No, it doesn't stop there** for the manual Transit line field check. Admin matching includes the seekers' actual division name in the Yes/No hints.
 - **Field checks** are clearly labelled; the hider answers truthfully on the ground and still draws cards, but the stations aren't auto-chopped.
 
 ## Expert Mode vs Standard

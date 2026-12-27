@@ -3,6 +3,7 @@ import type {
   DistanceOption,
   GameSize,
   Mode,
+  PendingQuestion,
   PoiKey,
   QuestionDef,
   Units,
@@ -705,3 +706,125 @@ export function isAutoComputableKind(kind: QuestionDef["kind"], hasPoi: boolean)
 }
 
 export { optionApplies };
+
+export interface AnswerOptionPreview {
+  label: string;
+  hint: string;
+  tone: "positive" | "negative" | "neutral";
+}
+
+/**
+ * Human-readable preview of the possible answers for a question, shown before asking so
+ * the seekers know exactly what the hider can answer (e.g. Higher / Lower / Equal for wind
+ * speed, Yes / No for matching questions, Closer / Further for measuring).
+ */
+export function answerOptionsPreview(
+  pending: Pick<PendingQuestion, "kind" | "label" | "params">,
+  opts: { adminSeekerName?: string | null } = {},
+): AnswerOptionPreview[] {
+  const pos = (label: string, hint: string): AnswerOptionPreview => ({ label, hint, tone: "positive" });
+  const neg = (label: string, hint: string): AnswerOptionPreview => ({ label, hint, tone: "negative" });
+  const neutral = (label: string, hint: string): AnswerOptionPreview => ({ label, hint, tone: "neutral" });
+  const poi = pending.params.poiKey ? POI_META[pending.params.poiKey] : null;
+  const poiName = poi ? poi.label.toLowerCase() : "feature";
+
+  switch (pending.kind) {
+    case "radar": {
+      const d = pending.params.radiusLabel;
+      return [
+        pos("Yes", d ? `Hider is within ${d} of the seekers` : "Hider is inside the radar radius"),
+        neg("No", d ? `Hider is farther than ${d} from the seekers` : "Hider is outside the radar radius"),
+      ];
+    }
+    case "thermometer":
+      return [
+        pos("Hotter", "Hider is closer to the seekers' new spot than before they moved"),
+        neg("Colder", "Hider is farther from the seekers' new spot than before"),
+      ];
+    case "coord-match": {
+      const axis = pending.params.axis === "lng" ? "longitude" : "latitude";
+      return [pos("Yes", `Hider is in the same degree of ${axis} as the seekers`), neg("No", `Hider is in a different degree of ${axis}`)];
+    }
+    case "admin-match": {
+      const rank = pending.params.adminRank ?? 0;
+      const what = rank === 0 ? "country" : `${ordinal(rank)} admin division`;
+      const yours = opts.adminSeekerName ? ` (yours: ${opts.adminSeekerName})` : "";
+      return [pos("Yes", `Hider's ${what} is the same as yours${yours}`), neg("No", `Hider's ${what} is different from yours${yours}`)];
+    }
+    case "station-name-length":
+      return [
+        pos("Yes", "Hider's station name has the same number of characters as the seekers' nearest station"),
+        neg("No", "Hider's station name is a different length"),
+      ];
+    case "transit-line":
+      return [
+        pos("Yes", "The seekers' nearest transit line stops at the hider's station"),
+        neg("No", "The seekers' nearest transit line does not stop at the hider's station"),
+      ];
+    case "landmass":
+      return [pos("Yes", "Hider is on the same island or the mainland as the seekers"), neg("No", "Hider is on a different island or the mainland")];
+    case "water-match":
+      return [pos("Yes", "Hider's nearest major body of water is the same as yours"), neg("No", "Hider's nearest major body of water is different")];
+    case "water-measure":
+      return [pos("Closer", "Hider is closer to a named body of water than the seekers are"), neg("Further", "Hider is farther from every named body of water")];
+    case "elevation-measure":
+      return [pos("Closer", "Hider's elevation is closer to sea level than the seekers'"), neg("Further", "Hider's elevation is farther from sea level than the seekers'")];
+    case "admin-border": {
+      const rank = pending.params.adminRank ?? 1;
+      return [
+        pos("Closer", `Hider is closer to a ${ordinal(rank)} admin division border than the seekers`),
+        neg("Further", `Hider is farther from every ${ordinal(rank)} admin division border`),
+      ];
+    }
+    case "poi-match":
+      return [
+        pos("Yes · same", `Hider's nearest ${poiName} is the same as the seekers' nearest ${poiName}`),
+        neg("No · different", `Hider's nearest ${poiName} is a different ${poiName}`),
+      ];
+    case "poi-measure":
+      return [
+        pos("Closer", `Hider is closer to the nearest ${poiName} than the seekers are`),
+        neg("Further", `Hider is farther from the nearest ${poiName} than the seekers are`),
+      ];
+    case "metro-tentacle":
+      return [
+        pos("Named line", "Hider is within reach and nearest to a metro line — the hider names that line"),
+        neg("Outside reach", "Hider is farther than the reach distance from the seekers"),
+        neutral("Null", "Hider is within reach, but no metro line is within reach of the seekers"),
+      ];
+    case "tentacle":
+      if (!pending.params.poiKey) {
+        return [pos("Within reach", "Hider is inside the reach distance"), neg("Not within reach", "Hider is farther than the reach distance")];
+      }
+      return [
+        pos(`Named ${poiName}`, `Hider is within reach and nearest to a ${poiName} — the hider names it`),
+        neg("Outside reach", "Hider is farther than the reach distance from the seekers"),
+        neutral("Null", `Hider is within reach, but no ${poi ? poi.plural : "matching features"} are within reach`),
+      ];
+    case "weather": {
+      const meta = pending.params.weatherKey ? WEATHER_META[pending.params.weatherKey] : null;
+      const metric = meta?.metricLabel ?? "reading";
+      return [
+        pos("Higher", `Hider's ${metric} reads higher than the seekers'`),
+        neg("Lower", `Hider's ${metric} reads lower than the seekers'`),
+        neutral("Equal", `Both ${metric} readings match within the tie tolerance`),
+      ];
+    }
+    case "field-match":
+      if (pending.label === "Transit line") {
+        return [
+          pos("Yes, it stops there", "The seekers' nearest transit line stops at the hider's station"),
+          neg("No, it doesn't stop there", "It does not stop at the hider's station"),
+        ];
+      }
+      return [pos("Yes, same", `Hider's ${pending.label.toLowerCase()} matches yours`), neg("No, different", `Hider's ${pending.label.toLowerCase()} is different from yours`)];
+    case "field-measure": {
+      const target = pending.label.startsWith("A ") || pending.label.startsWith("An ") ? pending.label.toLowerCase() : `the ${pending.label.toLowerCase()}`;
+      return [pos("Closer", `Hider is closer to ${target} than the seekers are`), neg("Further", `Hider is farther from ${target} than the seekers are`)];
+    }
+    case "photo":
+      return [neutral("Photo sent", "The hider sends the requested photo"), neutral("Can't answer", "The subject isn't available in the hider's zone")];
+    default:
+      return [];
+  }
+}

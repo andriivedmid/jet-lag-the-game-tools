@@ -37,6 +37,7 @@ import { repeatCountFor } from "../lib/pending";
 import { formatShortDuration } from "../lib/geo";
 import type { Category, PendingQuestion, QuestionDef, QuestionRecord } from "../types";
 import QuestionComposer from "./QuestionComposer";
+import AnswerOptions from "./AnswerOptions";
 import { useTick } from "../hooks";
 
 function groupDefs(defs: QuestionDef[]): Array<{ group: string; items: QuestionDef[] }> {
@@ -342,6 +343,7 @@ function PendingSeekerCard({
           <p className="prompt-text">“{pending.prompt}”</p>
         </div>
       </div>
+      <AnswerOptions pending={pending} />
       <div className="pending-waiting">
         <div className="typing-dots">
           <span />
