@@ -597,10 +597,13 @@ h1 {
 }
 .playmode-card {
   position: relative;
-  text-align: left;
+  text-align: center;
+  align-items: center;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  justify-content: center;
+  gap: 8px;
+  min-height: 84px;
   background: var(--cream);
   border: 1.5px solid var(--ink);
   border-radius: 16px;

@@ -21,7 +21,7 @@ import {
 import { useGame } from "../store";
 import type { GameConfig, GameSize, LatLng, Mode, PlayMode, Role, TransitKind, TransitStation, Units } from "../types";
 import { PLACE_PRESETS, type PlacePreset } from "../data/presets";
-import { PLAY_MODE_META } from "../data/playModes";
+import { PLAY_MODE_NAMES } from "../data/playModes";
 import { joinLobby, useLobby } from "../lib/lobby";
 import { TRANSIT_FILTERS, activeStationsForTypes, normalizeTransitTypes } from "../data/transit";
 import {
@@ -694,12 +694,10 @@ export default function SetupScreen() {
               <span className="step-num">01</span>
               <div>
                 <h2>Choose how to play</h2>
-                <p>Play a real two-device round with lobbies, practise solo with travel time, or use the original sandbox.</p>
               </div>
             </div>
             <div className="playmode-grid">
               {(["play", "try", "sandbox"] as PlayMode[]).map((pm) => {
-                const meta = PLAY_MODE_META[pm];
                 const active = (cfg.playMode ?? "play") === pm;
                 return (
                   <button
@@ -710,14 +708,7 @@ export default function SetupScreen() {
                     aria-pressed={active}
                   >
                     <span className="mode-radio">{active && <Check size={13} strokeWidth={3.5} />}</span>
-                    <span className="mode-kicker">{meta.kicker}</span>
-                    <span className="mode-name">{meta.name}</span>
-                    <span className="mode-blurb">{meta.blurb}</span>
-                    <span className="mode-points">
-                      {meta.points.map((p) => (
-                        <em key={p}>{p}</em>
-                      ))}
-                    </span>
+                    <span className="mode-name">{PLAY_MODE_NAMES[pm]}</span>
                   </button>
                 );
               })}
