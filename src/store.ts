@@ -305,7 +305,6 @@ export function expertAskedInCycle(
 export function askBlockReason(s: PersistedState): string | null {
   if (s.screen !== "game" || !s.config) return "No game in progress.";
   if (s.phase === "moving") return "The hider is relocating — questions are paused.";
-  if (s.phase === "endgame") return "Endgame has begun — questions are closed.";
   if (s.phase === "ended") return "This round has ended.";
   if (s.pendingQuestion) return "The hider hasn't answered the last question yet.";
   if (s.draws.length > 0) return "Finish the reward draw first.";

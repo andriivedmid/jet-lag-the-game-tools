@@ -132,7 +132,7 @@ export default function MapView() {
   const showHider = role === "hider" || phase === "ended";
   // Seekers play on the plain map (stations as dots, board outlined) without zone highlights
   // until the round ends. Hiders always see the organic zone overlay.
-  const showStationAreas = (role === "hider" || phase === "ended") && phase !== "endgame";
+  const showStationAreas = role === "hider" || phase === "ended";
   const modeMeta: Record<Mode, string> = { standard: "STANDARD", expert: "EXPERT" };
 
   // Map init
@@ -237,7 +237,7 @@ export default function MapView() {
     if (!boundaryGroupRef.current) boundaryGroupRef.current = L.layerGroup().addTo(map);
     const group = boundaryGroupRef.current;
     group.clearLayers();
-    if (!hasBoundary || phase === "endgame") return;
+    if (!hasBoundary) return;
     for (const ring of config.boundary ?? []) {
       const latlngs = [ring.outer, ...ring.holes].map((r) => r.map((p) => [p.lat, p.lng] as [number, number]));
       L.polygon(latlngs, {
@@ -250,13 +250,13 @@ export default function MapView() {
         interactive: false,
       }).addTo(group);
     }
-  }, [config.boundary, hasBoundary, phase]);
+  }, [config.boundary, hasBoundary]);
 
   // Circular board: dark fill (hider view) below zones + crisp outline above zones.
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
-    if (!hasBoundary && phase !== "endgame") {
+    if (!hasBoundary) {
       const center: [number, number] = [config.center.lat, config.center.lng];
       const radius = config.radiusKm * 1000;
       if (!boardCircleRef.current) {
@@ -481,8 +481,8 @@ export default function MapView() {
       ctx.setTransform(1, 0, 0, 1, 0, 0);
       ctx.clearRect(0, 0, pw, ph);
 
-      // Endgame: grey out the entire map except the hider's circular hiding zone, and
-      // outline that zone. Everything outside the zone is intentionally hidden.
+      // Endgame: grey out the whole map semi-transparently except the hider's circular
+      // hiding zone, then continue drawing the normal question areas/previews on top.
       if (phase === "endgame") {
         const center = map.latLngToContainerPoint([hider.lat, hider.lng]);
         const metersPerPx = (156543.03392 * Math.cos((hider.lat * Math.PI) / 180)) / Math.pow(2, map.getZoom());
@@ -490,9 +490,9 @@ export default function MapView() {
         ctx.setTransform(1, 0, 0, 1, 0, 0);
         ctx.globalAlpha = 1;
         ctx.globalCompositeOperation = "source-over";
-        ctx.fillStyle = "#6b7280";
+        ctx.fillStyle = "rgba(75, 85, 99, 0.55)";
         ctx.fillRect(0, 0, pw, ph);
-        // Punch a transparent hole for the hiding zone.
+        // Punch a clear hole for the hiding zone.
         ctx.globalCompositeOperation = "destination-out";
         ctx.beginPath();
         ctx.arc(center.x * dpr, center.y * dpr, radiusPx * dpr, 0, Math.PI * 2);
@@ -507,7 +507,7 @@ export default function MapView() {
         ctx.arc(center.x, center.y, radiusPx, 0, Math.PI * 2);
         ctx.stroke();
         ctx.setLineDash([]);
-        return;
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
       }
 
       const ops = allAreaOps;
@@ -844,8 +844,6 @@ export default function MapView() {
     const auto = new Set(board.autoRuledOut ?? []);
     const canMark = role === "seeker" && phase === "seeking";
     board.stations.forEach((st, i) => {
-      // During endgame only the hiding zone matters; stations outside it stay hidden under the grey.
-      if (phase === "endgame" && haversineMeters(st, hider) > zoneRadiusM + 1) return;
       if (mask[i] !== 1) {
         const manualZone = manual.has(st.id);
         const autoOut = auto.has(st.id);
@@ -1021,47 +1019,29 @@ export default function MapView() {
       <div ref={hostRef} className="leaflet-host game-map" aria-label="Live game board map" />
 
       {/* Board stats card */}
-      {phase === "endgame" ? (
-        <div className="map-stats glass endgame">
-          <div className="map-stats-top">
-            <span className="map-stats-kicker">Endgame</span>
-            <span className={`mini-badge ${config.mode}`}>{modeMeta[config.mode]}</span>
-          </div>
-          <div className="map-stats-main">
-            <strong>Zone</strong>
-            <span>Search the {formatDistanceMeters(zoneRadiusM, config.units, 0)} hiding zone on foot</span>
-          </div>
-          <div className="map-stats-foot">
-            <span>
-              {config.center.label.split(",")[0]} · questions cleared · everything outside the zone is greyed out
-            </span>
-          </div>
+      <div className={`map-stats glass ${phase === "endgame" ? "endgame" : ""}`}>
+        <div className="map-stats-top">
+          <span className="map-stats-kicker">{phase === "endgame" ? "Endgame · open station zones" : "Open station zones"}</span>
+          <span className={`mini-badge ${config.mode}`}>{modeMeta[config.mode]}</span>
         </div>
-      ) : (
-        <div className="map-stats glass">
-          <div className="map-stats-top">
-            <span className="map-stats-kicker">Open station zones</span>
-            <span className={`mini-badge ${config.mode}`}>{modeMeta[config.mode]}</span>
-          </div>
-          <div className="map-stats-main">
-            <strong>{remainingPct.toFixed(remainingPct < 10 ? 1 : 0)}%</strong>
-            <span>
-              {board.remaining} of {board.total} station zone{board.total === 1 ? "" : "s"} still open
-            </span>
-          </div>
-          <div className="map-progress">
-            <div ref={boardPulseRef} className="map-progress-fill" style={{ width: `${Math.max(1.5, remainingPct)}%` }} />
-          </div>
-          <div className="map-stats-foot">
-            <span>
-              {config.center.label.split(",")[0]} ·{" "}
-              {hasBoundary && config.boundaryAreaSqMi ? `${Math.round(config.boundaryAreaSqMi).toLocaleString()} sq mi` : `${formatDistanceMeters(config.radiusKm * 2000, config.units, 0)} across`}
-              {showStationAreas ? ` · zones cover ${Math.round(zoneCoveragePct)}% of the board` : ""}
-            </span>
-            {showHider && <span className="hider-view-tag">HIDER VIEW · secret shown</span>}
-          </div>
+        <div className="map-stats-main">
+          <strong>{remainingPct.toFixed(remainingPct < 10 ? 1 : 0)}%</strong>
+          <span>
+            {board.remaining} of {board.total} station zone{board.total === 1 ? "" : "s"} still open
+          </span>
         </div>
-      )}
+        <div className="map-progress">
+          <div ref={boardPulseRef} className="map-progress-fill" style={{ width: `${Math.max(1.5, remainingPct)}%` }} />
+        </div>
+        <div className="map-stats-foot">
+          <span>
+            {config.center.label.split(",")[0]} ·{" "}
+            {hasBoundary && config.boundaryAreaSqMi ? `${Math.round(config.boundaryAreaSqMi).toLocaleString()} sq mi` : `${formatDistanceMeters(config.radiusKm * 2000, config.units, 0)} across`}
+            {phase === "endgame" ? " · inside the grey hiding zone" : showStationAreas ? ` · zones cover ${Math.round(zoneCoveragePct)}% of the board` : ""}
+          </span>
+          {showHider && <span className="hider-view-tag">HIDER VIEW · secret shown</span>}
+        </div>
+      </div>
 
       {pickMode && (
         <div className="map-pick-banner">

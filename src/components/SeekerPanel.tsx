@@ -129,31 +129,22 @@ export default function SeekerPanel() {
           </div>
         </div>
 
-        {phase === "seeking" && (
-          <div className="endgame-entry">
-            <button type="button" className="btn dark wide" onClick={() => enterEndgame()}>
-              <Flag size={15} /> Enter endgame
-            </button>
-            <p>
-              Only possible while the seekers are inside the hider&apos;s {formatDistanceMeters(SIZE_META[config.size].zoneRadiusM, config.units, 0)} hiding zone. Entering
-              clears all questions, zooms the map into the zone and greys out everything outside it.
-            </p>
+        {phase === "endgame" && (
+          <div className="panel-banner endgame-banner">
+            <span className="banner-icon">
+              <Flag size={18} />
+            </span>
+            <div>
+              <strong>Endgame underway</strong>
+              <p>
+                The map is zoomed to the hider&apos;s {formatDistanceMeters(SIZE_META[config.size].zoneRadiusM, config.units, 0)} hiding zone, greyed outside the
+                zone. You can still ask questions as normal — the round ends when the hider is found.
+              </p>
+            </div>
           </div>
         )}
 
-        {phase === "endgame" ? (
-          <div className="endgame-card">
-            <span className="endgame-kicker">
-              <Flag size={13} /> ENDGAME
-            </span>
-            <h2>Search the hiding zone</h2>
-            <p>
-              All questions are cleared. The map is zoomed into the hider&apos;s{" "}
-              {formatDistanceMeters(SIZE_META[config.size].zoneRadiusM, config.units, 0)} hiding zone; everything outside it is greyed out.
-            </p>
-            <p>Search on foot — the round ends when the hider is found.</p>
-          </div>
-        ) : pendingQuestion ? (
+        {pendingQuestion ? (
           <PendingSeekerCard
             pending={pendingQuestion}
             busy={busy}
@@ -337,7 +328,19 @@ export default function SeekerPanel() {
           </>
         )}
 
-        {phase !== "endgame" && <HistoryLog history={history} />}
+        <HistoryLog history={history} />
+
+        {phase === "seeking" && (
+          <div className="endgame-entry bottom">
+            <button type="button" className="btn dark wide" onClick={() => enterEndgame()}>
+              <Flag size={15} /> Enter endgame
+            </button>
+            <p>
+              Only possible while the seekers are inside the hider&apos;s {formatDistanceMeters(SIZE_META[config.size].zoneRadiusM, config.units, 0)} hiding zone. Entering
+              clears all questions, zooms the map into the zone and greys out everything outside it.
+            </p>
+          </div>
+        )}
       </div>
     </div>
   );

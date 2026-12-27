@@ -924,10 +924,16 @@ describe("endgame", () => {
     expect(s.expertAsked).toEqual({});
     expect(s.board!.areaOps).toEqual([]);
     expect(s.board!.remaining).toBe(s.board!.total);
-    // No more questions and the hideout is locked.
-    expect(askBlockReason(s)).toMatch(/Endgame/i);
+    // Questions remain available during endgame; the hideout is locked and endgame can't restart.
+    expect(askBlockReason(s)).toBeNull();
     expect(s.setHider({ lat: STATIONS[1].lat, lng: STATIONS[1].lng })).toBe(false);
     expect(s.enterEndgame()).toBe(false);
+    // Asking and answering still updates the board during endgame.
+    await askAndAnswer(def("standard", "small", "radar", "1 mi"));
+    const after = useGame.getState();
+    expect(after.phase).toBe("endgame");
+    expect(after.history).toHaveLength(1);
+    expect(after.board!.areaOps!.length).toBeGreaterThan(0);
   });
 
   it("keeps the current hideout area while the hider moves inside it, even if another station is closer", () => {

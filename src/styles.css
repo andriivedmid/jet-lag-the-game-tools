@@ -2531,6 +2531,24 @@ h1 {
   line-height: 1.35;
   color: var(--ink-soft);
 }
+.endgame-entry.bottom {
+  margin-top: 14px;
+  margin-bottom: 0;
+  background: var(--gold-soft);
+}
+.panel-banner.endgame-banner {
+  background: var(--gold-soft);
+}
+.panel-banner.endgame-banner .banner-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 9px;
+  background: var(--ink);
+  color: var(--lime);
+}
 .endgame-card {
   padding: 16px 15px;
   background: var(--ink);
