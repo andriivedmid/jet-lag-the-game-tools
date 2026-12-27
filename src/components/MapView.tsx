@@ -4,9 +4,9 @@ import "leaflet/dist/leaflet.css";
 import { Crosshair, LocateFixed, Maximize2, Minus, Navigation, Plus, X } from "lucide-react";
 import { useGame } from "../store";
 import type { MapPreview } from "../store";
-import { SIZE_META, decodeMask, formatCoord, formatDistanceMeters } from "../lib/geo";
+import { SIZE_META, decodeMask, formatCoord, formatDistanceMeters, inCircle } from "../lib/geo";
+import { pointInBoundary } from "../lib/boundary";
 import { nearestStation, stationEmoji } from "../lib/external";
-import { renderOrganicBoard, type Ring } from "../lib/organic";
 import { ordinal } from "../data/questions";
 import type { AreaOp, Mode } from "../types";
 
@@ -53,7 +53,7 @@ export default function MapView() {
 
   const hostRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
-  const zoneGroupRef = useRef<L.LayerGroup | null>(null);
+  const zoneCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const impossibleCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const boardCircleRef = useRef<L.Circle | null>(null);
   const boardOutlineRef = useRef<L.Circle | null>(null);
@@ -71,22 +71,39 @@ export default function MapView() {
 
   const zoneRadiusM = SIZE_META[config.size].zoneRadiusM;
   const hasBoundary = !!config.boundary?.length;
-  const overlay = useMemo(
-    () =>
-      renderOrganicBoard({
-        stations: board.stations,
-        alive: decodeMask(board.mask),
-        center: config.center,
-        radiusKm: hasBoundary ? undefined : config.radiusKm,
-        boundary: config.boundary,
-        bounds: board.bounds,
-        zoneRadiusM,
-        // Zones are drawn as Leaflet vector polygons in the game map so borders stay
-        // razor-sharp at any zoom; only the ring geometry is needed here.
-        noCanvas: true,
-      }),
-    [board.mask, board.stations, config.center.lat, config.center.lng, config.radiusKm, config.boundary, hasBoundary, board.bounds, zoneRadiusM],
-  );
+  // Rough percentage of the board covered by alive station zones (for the stats card only;
+  // the zones themselves are drawn as true screen-resolution circles, never a raster grid).
+  const zoneCoveragePct = useMemo(() => {
+    if (!(role === "hider" || phase === "ended")) return 0;
+    const alive = decodeMask(board.mask);
+    const liveStations = board.stations.filter((_st, i) => alive[i] === 1);
+    if (!liveStations.length) return 0;
+    const cos = Math.cos((config.center.lat * Math.PI) / 180);
+    const r2 = zoneRadiusM * zoneRadiusM;
+    const N = 40;
+    const { south, north, west, east } = board.bounds;
+    let inBoard = 0;
+    let covered = 0;
+    for (let r = 0; r < N; r++) {
+      const lat = south + ((north - south) * (r + 0.5)) / N;
+      for (let c = 0; c < N; c++) {
+        const lng = west + ((east - west) * (c + 0.5)) / N;
+        const p = { lat, lng };
+        const insideBoard = config.boundary?.length ? pointInBoundary(config.boundary, p) : inCircle(config.center, config.radiusKm, p);
+        if (!insideBoard) continue;
+        inBoard++;
+        for (const st of liveStations) {
+          const dy = (st.lat - lat) * 111195;
+          const dx = (st.lng - lng) * 111195 * cos;
+          if (dx * dx + dy * dy <= r2) {
+            covered++;
+            break;
+          }
+        }
+      }
+    }
+    return inBoard ? (covered / inBoard) * 100 : 0;
+  }, [role, phase, board.mask, board.stations, board.bounds, config.center, config.radiusKm, config.boundary, zoneRadiusM]);
   // Manually ruled-out stations also rule out their circular hiding zone: draw each such
   // zone as an inverse radar op (subtract the disc from the possible area).
   const manualZoneOps = useMemo<AreaOp[]>(() => {
@@ -126,7 +143,15 @@ export default function MapView() {
     impossibleCanvas.style.pointerEvents = "none";
     impossibleCanvasRef.current = impossibleCanvas;
     map.createPane("zonePane");
-    map.getPane("zonePane")!.style.zIndex = "410";
+    const zonePane = map.getPane("zonePane")!;
+    zonePane.style.zIndex = "410";
+    zonePane.style.pointerEvents = "none";
+    const zoneCanvas = L.DomUtil.create("canvas", "zone-area-canvas", zonePane) as HTMLCanvasElement;
+    zoneCanvas.style.position = "absolute";
+    zoneCanvas.style.left = "0";
+    zoneCanvas.style.top = "0";
+    zoneCanvas.style.pointerEvents = "none";
+    zoneCanvasRef.current = zoneCanvas;
     map.createPane("adminPane");
     map.getPane("adminPane")!.style.zIndex = "420";
     map.createPane("boardPane");
@@ -140,7 +165,6 @@ export default function MapView() {
       maxZoom: 19,
       attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
     }).addTo(map);
-    zoneGroupRef.current = L.layerGroup().addTo(map);
     stationGroupRef.current = L.layerGroup().addTo(map);
     previewGroupRef.current = L.layerGroup().addTo(map);
 
@@ -163,7 +187,7 @@ export default function MapView() {
       ro.disconnect();
       map.remove();
       mapRef.current = null;
-      zoneGroupRef.current = null;
+      zoneCanvasRef.current = null;
       impossibleCanvasRef.current = null;
       boardCircleRef.current = null;
       boardOutlineRef.current = null;
@@ -259,27 +283,158 @@ export default function MapView() {
     }
   }, [config.center.lat, config.center.lng, config.radiusKm, hasBoundary, showStationAreas]);
 
-  // Possible station zones as vector polygons, razor-sharp at every zoom level.
+  // Possible station hiding zones: true circles drawn on a screen-resolution canvas that
+  // re-renders on every pan/zoom and clips to the board. No fixed raster grid, so edges stay
+  // perfectly round at any zoom; the ink outline is the union's outer boundary only.
   useEffect(() => {
-    const group = zoneGroupRef.current;
-    if (!group) return;
-    group.clearLayers();
-    if (!showStationAreas || !overlay.rings.length) return;
-    const { south, west, north, east } = board.bounds;
-    const U = overlay.grid;
-    const toLatLngs = (rings: Ring[]) =>
-      rings.map((ring) => ring.map(([x, y]) => [north - (y / U) * (north - south), west + (x / U) * (east - west)] as [number, number]));
-    L.polygon(toLatLngs(overlay.rings), {
-      pane: "zonePane",
-      interactive: false,
-      color: "#121826",
-      weight: 2.8,
-      opacity: 0.95,
-      fillColor: "#c8f05a",
-      fillOpacity: 0.66,
-      fillRule: "evenodd",
-    }).addTo(group);
-  }, [overlay.rings, overlay.grid, showStationAreas, board.bounds]);
+    const map = mapRef.current;
+    const canvas = zoneCanvasRef.current;
+    if (!map || !canvas) return;
+    const fillMask = document.createElement("canvas");
+    const layerCanvas = document.createElement("canvas");
+    let raf = 0;
+
+    const draw = () => {
+      raf = 0;
+      const size = map.getSize();
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const pw = Math.max(1, Math.round(size.x * dpr));
+      const ph = Math.max(1, Math.round(size.y * dpr));
+      for (const c of [canvas, fillMask, layerCanvas]) {
+        if (c.width !== pw || c.height !== ph) {
+          c.width = pw;
+          c.height = ph;
+        }
+        c.style.width = `${size.x}px`;
+        c.style.height = `${size.y}px`;
+      }
+      L.DomUtil.setPosition(canvas, map.containerPointToLayerPoint([0, 0]));
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.globalAlpha = 1;
+      ctx.clearRect(0, 0, pw, ph);
+      if (!showStationAreas) return;
+
+      const alive = decodeMask(board.mask);
+      const liveStations = board.stations.filter((_st, i) => alive[i] === 1);
+      if (!liveStations.length) return;
+
+      const project = (lat: number, lng: number) => map.latLngToContainerPoint([lat, lng]);
+      const boardPath = new Path2D();
+      if (hasBoundary) {
+        const addRing = (pts: Array<{ lat: number; lng: number }>) => {
+          if (!pts.length) return;
+          const p0 = project(pts[0].lat, pts[0].lng);
+          boardPath.moveTo(p0.x, p0.y);
+          for (let i = 1; i < pts.length; i++) {
+            const p = project(pts[i].lat, pts[i].lng);
+            boardPath.lineTo(p.x, p.y);
+          }
+          boardPath.closePath();
+        };
+        for (const ring of config.boundary ?? []) {
+          addRing(ring.outer);
+          for (const hole of ring.holes) addRing(hole);
+        }
+      } else {
+        const c = project(config.center.lat, config.center.lng);
+        const radiusM = config.radiusKm * 1000;
+        const north = project(config.center.lat + radiusM / 111195, config.center.lng);
+        const east = project(config.center.lat, config.center.lng + radiusM / (111195 * Math.max(0.02, Math.cos((config.center.lat * Math.PI) / 180))));
+        boardPath.ellipse(c.x, c.y, Math.max(0.5, Math.abs(east.x - c.x)), Math.max(0.5, Math.abs(north.y - c.y)), 0, 0, Math.PI * 2);
+      }
+
+      const pixelsPerMeterAt = (lat: number) => {
+        const d = 0.001;
+        const y0 = project(lat, 0).y;
+        const y1 = project(lat + d, 0).y;
+        return Math.abs(y1 - y0) / (d * 111195);
+      };
+      const circles = liveStations.map((st) => {
+        const c = project(st.lat, st.lng);
+        return { x: c.x, y: c.y, r: Math.max(0.5, zoneRadiusM * pixelsPerMeterAt(st.lat)) };
+      });
+
+      const mctx = fillMask.getContext("2d");
+      const lctx = layerCanvas.getContext("2d");
+      if (!mctx || !lctx) return;
+
+      // Union fill mask (white, opaque). Overlapping circles simply stay white.
+      mctx.setTransform(1, 0, 0, 1, 0, 0);
+      mctx.globalCompositeOperation = "source-over";
+      mctx.clearRect(0, 0, pw, ph);
+      mctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      mctx.save();
+      mctx.clip(boardPath, "evenodd");
+      mctx.fillStyle = "#fff";
+      for (const c of circles) {
+        mctx.beginPath();
+        mctx.arc(c.x, c.y, c.r, 0, Math.PI * 2);
+        mctx.fill();
+      }
+      mctx.restore();
+
+      // Lime fill layer: tint the mask and draw it at the zone fill opacity.
+      lctx.setTransform(1, 0, 0, 1, 0, 0);
+      lctx.globalCompositeOperation = "source-over";
+      lctx.clearRect(0, 0, pw, ph);
+      lctx.fillStyle = "#c8f05a";
+      lctx.fillRect(0, 0, pw, ph);
+      lctx.globalCompositeOperation = "destination-in";
+      lctx.drawImage(fillMask, 0, 0);
+      lctx.globalCompositeOperation = "source-over";
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.globalAlpha = 0.66;
+      ctx.drawImage(layerCanvas, 0, 0);
+      ctx.globalAlpha = 1;
+
+      // Ink outline: stroke every circle, then erase everything inside the union mask.
+      // Only the outer half of the union boundary survives, so overlaps show no inner arcs.
+      lctx.setTransform(1, 0, 0, 1, 0, 0);
+      lctx.clearRect(0, 0, pw, ph);
+      lctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      lctx.save();
+      lctx.clip(boardPath, "evenodd");
+      lctx.strokeStyle = "#121826";
+      lctx.lineWidth = 5.6;
+      lctx.lineJoin = "round";
+      for (const c of circles) {
+        lctx.beginPath();
+        lctx.arc(c.x, c.y, c.r, 0, Math.PI * 2);
+        lctx.stroke();
+      }
+      lctx.restore();
+      lctx.setTransform(1, 0, 0, 1, 0, 0);
+      lctx.globalCompositeOperation = "destination-out";
+      lctx.drawImage(fillMask, 0, 0);
+      lctx.globalCompositeOperation = "source-over";
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.globalAlpha = 0.95;
+      ctx.drawImage(layerCanvas, 0, 0);
+      ctx.globalAlpha = 1;
+    };
+
+    const schedule = () => {
+      if (!raf) raf = requestAnimationFrame(draw);
+    };
+    draw();
+    map.on("move zoom zoomend moveend viewreset resize", schedule);
+    return () => {
+      if (raf) cancelAnimationFrame(raf);
+      map.off("move zoom zoomend moveend viewreset resize", schedule);
+    };
+  }, [
+    board.mask,
+    board.stations,
+    showStationAreas,
+    config.center.lat,
+    config.center.lng,
+    config.radiusKm,
+    config.boundary,
+    hasBoundary,
+    zoneRadiusM,
+  ]);
 
   // Exact impossible-area overlay: re-rendered at screen resolution on every pan/zoom.
   // Circles, half-planes, polygons and distance buffers are drawn as true vector shapes
@@ -827,7 +982,7 @@ export default function MapView() {
           <span>
             {config.center.label.split(",")[0]} ·{" "}
             {hasBoundary && config.boundaryAreaSqMi ? `${Math.round(config.boundaryAreaSqMi).toLocaleString()} sq mi` : `${formatDistanceMeters(config.radiusKm * 2000, config.units, 0)} across`}
-            {showStationAreas ? ` · zones cover ${Math.round(overlay.coveragePct)}% of the board` : ""}
+            {showStationAreas ? ` · zones cover ${Math.round(zoneCoveragePct)}% of the board` : ""}
           </span>
           {showHider && <span className="hider-view-tag">HIDER VIEW · secret shown</span>}
         </div>
