@@ -833,6 +833,71 @@ describe("curses & power-ups", () => {
   });
 });
 
+describe("endgame", () => {
+  it("requires the seekers' exact location to be inside the hider's hiding zone, then clears all questions and saves that spot", async () => {
+    start({}, false);
+    expect(useGame.getState().enterEndgame()).toBe(false); // seekers start outside the hider's 400 m zone
+    expect(useGame.getState().phase).toBe("seeking");
+
+    // Ask and answer a question, then leave another pending with draws waiting.
+    await askAndAnswer(def("standard", "small", "radar", "1 mi"));
+    const pending = ask(def("standard", "small", "radar", "3 mi"));
+    expect(useGame.getState().board!.areaOps!.length).toBeGreaterThan(0);
+    expect(useGame.getState().history.length).toBeGreaterThan(0);
+    expect(useGame.getState().draws.length).toBeGreaterThan(0);
+    expect(useGame.getState().pendingQuestion?.id).toBe(pending.id);
+
+    // Inside the zone, but NOT at the station's coordinate — the exact seekers' point is saved.
+    const hider = useGame.getState().hider;
+    const exactSeeker = { lat: hider.lat + 0.0012, lng: hider.lng + 0.0007 };
+    useGame.getState().setSeeker(exactSeeker);
+    expect(useGame.getState().enterEndgame()).toBe(true);
+    const s = useGame.getState();
+    expect(s.phase).toBe("endgame");
+    expect(s.seeker).toEqual(exactSeeker);
+    expect(s.endgame).toMatchObject({
+      zoneCenter: { lat: hider.lat, lng: hider.lng },
+      zoneRadiusM: 400,
+      stationId: "node/1",
+      seekerAtEntry: exactSeeker,
+    });
+    // All questions cleared and previous board cuts reset.
+    expect(s.history).toEqual([]);
+    expect(s.pendingQuestion).toBeNull();
+    expect(s.draws).toEqual([]);
+    expect(s.selectedDefId).toBeNull();
+    expect(s.mapPreview).toBeNull();
+    expect(s.lastQuestionAt).toBeNull();
+    expect(s.expertAsked).toEqual({});
+    expect(s.board!.areaOps).toEqual([]);
+    expect(s.board!.remaining).toBe(s.board!.total);
+    // No more questions and the hideout is locked.
+    expect(askBlockReason(s)).toMatch(/Endgame/i);
+    expect(s.setHider({ lat: STATIONS[1].lat, lng: STATIONS[1].lng })).toBe(false);
+    expect(s.enterEndgame()).toBe(false);
+  });
+
+  it("keeps the current hideout area while the hider moves inside it, even if another station is closer", () => {
+    const A: TransitStation = { id: "A", name: "Station A", lat: 37.7749, lng: -122.4194, kind: "subway" };
+    const B: TransitStation = { id: "B", name: "Station B", lat: 37.7765, lng: -122.4194, kind: "subway" }; // ~178 m from A
+    start({ hiderStart: { lat: A.lat, lng: A.lng } }, true, [A, B]);
+    expect(currentStationOf(useGame.getState())?.id).toBe("A");
+
+    // Inside A's 400 m zone but much closer to B (~22 m): must remain in A's area, not jump.
+    const nearBButInsideA = { lat: A.lat + 0.0018, lng: A.lng };
+    expect(useGame.getState().setHider(nearBButInsideA)).toBe(true);
+    expect(currentStationOf(useGame.getState())?.id).toBe("A");
+
+    // Moving outside A's zone allows the hideout to snap to B.
+    expect(useGame.getState().setHider({ lat: A.lat + 0.005, lng: A.lng })).toBe(true);
+    expect(currentStationOf(useGame.getState())?.id).toBe("B");
+
+    // An explicit station click can still choose A even inside its own zone.
+    expect(useGame.getState().setHider({ lat: A.lat, lng: A.lng }, { stationId: "A" })).toBe(true);
+    expect(currentStationOf(useGame.getState())?.id).toBe("A");
+  });
+});
+
 describe("scoring & leaderboard", () => {
   it("adds clock + curse bonuses + hand time bonuses, with unused Duplicates copying the best time bonus", () => {
     start();

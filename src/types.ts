@@ -4,7 +4,17 @@ export type Mode = "standard" | "expert";
 export type GameSize = "small" | "medium" | "large";
 export type Units = "imperial" | "metric";
 export type Role = "seeker" | "hider";
-export type Phase = "seeking" | "moving" | "ended";
+export type Phase = "seeking" | "moving" | "endgame" | "ended";
+
+/** Snapshot saved when the seekers start the endgame from inside the hider's zone. */
+export interface EndgameState {
+  startedAtSec: number;
+  zoneCenter: LatLng;
+  zoneRadiusM: number;
+  stationId: string | null;
+  /** Exact seekers' coordinates at entry (not snapped to a station). */
+  seekerAtEntry: LatLng;
+}
 
 export type Category =
   | "matching"

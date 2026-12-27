@@ -8,6 +8,7 @@ import type {
   Bounds,
   CardDef,
   Category,
+  EndgameState,
   GameConfig,
   HandCard,
   LatLng,
@@ -28,11 +29,13 @@ import { matchesTransitTypes, normalizeTransitTypes } from "./data/transit";
 import { boundaryBounds, padBounds, pointInBoundary } from "./lib/boundary";
 import {
   HAND_LIMIT,
+  SIZE_META,
   boundsFor,
   countCells,
   decodeMask,
   encodeMask,
   formatClock,
+  formatDistanceMeters,
   haversineMeters,
   inCircle,
   shuffle,
@@ -106,6 +109,8 @@ interface PersistedState {
   screen: "setup" | "game";
   config: GameConfig | null;
   phase: Phase;
+  /** Snapshot of the endgame zone and the exact seekers' location when endgame started. */
+  endgame: EndgameState | null;
   role: Role;
   autoAnswer: boolean;
   board: BoardState | null;
@@ -152,8 +157,9 @@ export interface GameStore extends PersistedState {
   setCustomDistance: (v: string) => void;
   setMapPreview: (p: MapPreview | null) => void;
   setSeeker: (p: LatLng) => void;
-  setHider: (p: LatLng) => boolean;
+  setHider: (p: LatLng, opts?: { stationId?: string }) => boolean;
   toggleStationRuledOut: (stationId: string) => void;
+  enterEndgame: () => boolean;
   askQuestion: (pq: PendingQuestion) => void;
   answerPending: (override?: string) => Promise<boolean>;
   vetoPending: () => boolean;
@@ -185,6 +191,7 @@ function initialPersisted(): PersistedState {
     screen: "setup",
     config: null,
     phase: "seeking",
+    endgame: null,
     role: "seeker",
     autoAnswer: true,
     board: null,
@@ -295,6 +302,7 @@ export function expertAskedInCycle(
 export function askBlockReason(s: PersistedState): string | null {
   if (s.screen !== "game" || !s.config) return "No game in progress.";
   if (s.phase === "moving") return "The hider is relocating — questions are paused.";
+  if (s.phase === "endgame") return "Endgame has begun — questions are closed.";
   if (s.phase === "ended") return "This round has ended.";
   if (s.pendingQuestion) return "The hider hasn't answered the last question yet.";
   if (s.draws.length > 0) return "Finish the reward draw first.";
@@ -400,6 +408,7 @@ export const useGame = create<GameStore>()(
           screen: "game",
           config: { ...config, transitTypes },
           phase: "seeking",
+          endgame: null,
           role: "seeker",
           autoAnswer,
           board: {
@@ -453,6 +462,7 @@ export const useGame = create<GameStore>()(
       resetToSetup: () => {
         set({
           screen: "setup",
+          endgame: null,
           pendingQuestion: null,
           draws: [],
           clockRunning: false,
@@ -475,9 +485,10 @@ export const useGame = create<GameStore>()(
 
       setSeeker: (p) => set({ seeker: { lat: p.lat, lng: p.lng } }),
 
-      setHider: (p) => {
+      setHider: (p, opts) => {
         const s = get();
-        if (!s.board) return false;
+        if (!s.board || !s.config) return false;
+        if (s.phase === "endgame") return false; // hideout is locked once endgame starts
         const mask = decodeMask(s.board.mask);
         // Normal play: the hideout must be one of the remaining possible stations.
         // During Move: any station except the one being left (if there is another).
@@ -493,6 +504,24 @@ export const useGame = create<GameStore>()(
         if (!pool.length) {
           get().pushToast("error", "No stations available");
           return false;
+        }
+        // Clicking an explicit station dot always selects that station.
+        if (opts?.stationId) {
+          const chosen = pool.find((st) => st.id === opts.stationId);
+          if (chosen) {
+            set({ hider: { lat: chosen.lat, lng: chosen.lng } });
+            return true;
+          }
+        }
+        // Stay in the current station's hiding zone while the requested spot is still inside
+        // it — moving into an overlapping neighbour zone does not make the hideout jump.
+        if (s.phase === "seeking") {
+          const current = currentStationOf(s);
+          const zoneRadiusM = SIZE_META[s.config.size].zoneRadiusM;
+          if (current && pool.some((st) => st.id === current.id) && haversineMeters(p, current) <= zoneRadiusM + 1e-6) {
+            set({ hider: { lat: current.lat, lng: current.lng } });
+            return true;
+          }
         }
         const nearest = nearestStationTo(pool, p);
         if (!nearest) return false;
@@ -546,6 +575,58 @@ export const useGame = create<GameStore>()(
             autoRuledOut: [...auto],
           },
         });
+      },
+
+      enterEndgame: () => {
+        const s = get();
+        if (!s.config || !s.board || s.phase !== "seeking") return false;
+        const zoneRadiusM = SIZE_META[s.config.size].zoneRadiusM;
+        // The seekers must actually be inside the hider's hiding zone (exact seeker coords,
+        // not the nearest station or a snapped point).
+        if (haversineMeters(s.seeker, s.hider) > zoneRadiusM + 1e-6) {
+          get().pushToast(
+            "error",
+            "Not in the endgame zone",
+            `Get within ${formatDistanceMeters(zoneRadiusM, s.config.units, 0)} of the hider's hiding zone before starting the endgame.`,
+          );
+          return false;
+        }
+        const total = s.board.total;
+        const cells = new Uint8Array(total).fill(1);
+        const droppedDrawCards = s.draws.flatMap((d) => d.cards);
+        const station = currentStationOf(s);
+        set({
+          phase: "endgame",
+          endgame: {
+            startedAtSec: Math.floor(getElapsedSec(s)),
+            zoneCenter: { lat: s.hider.lat, lng: s.hider.lng },
+            zoneRadiusM,
+            stationId: station?.id ?? null,
+            seekerAtEntry: { lat: s.seeker.lat, lng: s.seeker.lng },
+          },
+          // Clear every question and its effects; keep the hider's hand/time bonuses and clock.
+          board: {
+            ...s.board,
+            mask: encodeMask(cells),
+            areaOps: [],
+            manualRuledOut: [],
+            autoRuledOut: [],
+            remaining: total,
+          },
+          history: [],
+          pendingQuestion: null,
+          draws: [],
+          discard: [...s.discard, ...droppedDrawCards],
+          expertAsked: {},
+          lastQuestionAt: null,
+          selectedDefId: null,
+          selectedCategory: null,
+          mapPreview: null,
+          pickMode: null,
+          busy: null,
+        });
+        get().pushToast("success", "Endgame!", "All questions are cleared. The map now shows only the hiding zone.");
+        return true;
       },
 
       askQuestion: (pq) => {
@@ -1365,7 +1446,7 @@ export const useGame = create<GameStore>()(
 
       resumeClock: () => {
         const s = get();
-        if (s.clockRunning || s.phase !== "seeking") return;
+        if (s.clockRunning || (s.phase !== "seeking" && s.phase !== "endgame")) return;
         set({ clockRunning: true, clockStartedAt: Date.now() });
       },
 
@@ -1420,6 +1501,7 @@ export const useGame = create<GameStore>()(
         screen: s.screen,
         config: s.config,
         phase: s.phase,
+        endgame: s.endgame,
         role: s.role,
         autoAnswer: s.autoAnswer,
         board: s.board,

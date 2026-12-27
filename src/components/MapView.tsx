@@ -4,7 +4,7 @@ import "leaflet/dist/leaflet.css";
 import { Crosshair, LocateFixed, Maximize2, Minus, Navigation, Plus, X } from "lucide-react";
 import { useGame } from "../store";
 import type { MapPreview } from "../store";
-import { SIZE_META, decodeMask, formatCoord, formatDistanceMeters, inCircle } from "../lib/geo";
+import { SIZE_META, decodeMask, formatCoord, formatDistanceMeters, haversineMeters, inCircle } from "../lib/geo";
 import { pointInBoundary } from "../lib/boundary";
 import { nearestStation, stationEmoji } from "../lib/external";
 import { ordinal } from "../data/questions";
@@ -119,7 +119,7 @@ export default function MapView() {
   const showHider = role === "hider" || phase === "ended";
   // Seekers play on the plain map (stations as dots, board outlined) without zone highlights
   // until the round ends. Hiders always see the organic zone overlay.
-  const showStationAreas = role === "hider" || phase === "ended";
+  const showStationAreas = (role === "hider" || phase === "ended") && phase !== "endgame";
   const modeMeta: Record<Mode, string> = { standard: "STANDARD", expert: "EXPERT" };
 
   // Map init
@@ -224,7 +224,7 @@ export default function MapView() {
     if (!boundaryGroupRef.current) boundaryGroupRef.current = L.layerGroup().addTo(map);
     const group = boundaryGroupRef.current;
     group.clearLayers();
-    if (!hasBoundary) return;
+    if (!hasBoundary || phase === "endgame") return;
     for (const ring of config.boundary ?? []) {
       const latlngs = [ring.outer, ...ring.holes].map((r) => r.map((p) => [p.lat, p.lng] as [number, number]));
       L.polygon(latlngs, {
@@ -237,13 +237,13 @@ export default function MapView() {
         interactive: false,
       }).addTo(group);
     }
-  }, [config.boundary, hasBoundary]);
+  }, [config.boundary, hasBoundary, phase]);
 
   // Circular board: dark fill (hider view) below zones + crisp outline above zones.
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
-    if (!hasBoundary) {
+    if (!hasBoundary && phase !== "endgame") {
       const center: [number, number] = [config.center.lat, config.center.lng];
       const radius = config.radiusKm * 1000;
       if (!boardCircleRef.current) {
@@ -281,7 +281,7 @@ export default function MapView() {
         boardOutlineRef.current = null;
       }
     }
-  }, [config.center.lat, config.center.lng, config.radiusKm, hasBoundary, showStationAreas]);
+  }, [config.center.lat, config.center.lng, config.radiusKm, hasBoundary, showStationAreas, phase]);
 
   // Possible station hiding zones: true circles drawn on a screen-resolution canvas that
   // re-renders on every pan/zoom and clips to the board. No fixed raster grid, so edges stay
@@ -467,6 +467,35 @@ export default function MapView() {
       if (!ctx) return;
       ctx.setTransform(1, 0, 0, 1, 0, 0);
       ctx.clearRect(0, 0, pw, ph);
+
+      // Endgame: grey out the entire map except the hider's circular hiding zone, and
+      // outline that zone. Everything outside the zone is intentionally hidden.
+      if (phase === "endgame") {
+        const center = map.latLngToContainerPoint([hider.lat, hider.lng]);
+        const metersPerPx = (156543.03392 * Math.cos((hider.lat * Math.PI) / 180)) / Math.pow(2, map.getZoom());
+        const radiusPx = zoneRadiusM / Math.max(1e-9, metersPerPx);
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.globalAlpha = 1;
+        ctx.globalCompositeOperation = "source-over";
+        ctx.fillStyle = "#6b7280";
+        ctx.fillRect(0, 0, pw, ph);
+        // Punch a transparent hole for the hiding zone.
+        ctx.globalCompositeOperation = "destination-out";
+        ctx.beginPath();
+        ctx.arc(center.x * dpr, center.y * dpr, radiusPx * dpr, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.globalCompositeOperation = "source-over";
+        // Dashed endgame-zone ring around the visible hiding zone.
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.strokeStyle = "#121826";
+        ctx.lineWidth = 2.6;
+        ctx.setLineDash([7, 6]);
+        ctx.beginPath();
+        ctx.arc(center.x, center.y, radiusPx, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        return;
+      }
 
       const ops = allAreaOps;
       const previewAreas = mapPreview?.answerAreas ?? [];
@@ -717,6 +746,10 @@ export default function MapView() {
   }, [
     allAreaOps,
     mapPreview?.answerAreas,
+    phase,
+    hider.lat,
+    hider.lng,
+    zoneRadiusM,
     config.center.lat,
     config.center.lng,
     config.radiusKm,
@@ -729,6 +762,15 @@ export default function MapView() {
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
+    if (phase === "endgame") {
+      // Endgame zooms the map into just the hider's hiding zone (once per entry/zone).
+      const key = `endgame:${hider.lat.toFixed(6)},${hider.lng.toFixed(6)}:${zoneRadiusM}`;
+      prevRoleRef.current = role;
+      if (lastHideoutFocusRef.current === key) return;
+      lastHideoutFocusRef.current = key;
+      map.fitBounds(L.latLng(hider.lat, hider.lng).toBounds(zoneRadiusM * 2), { padding: [16, 16], animate: true });
+      return;
+    }
     if (phase === "moving" || phase === "ended") {
       lastHideoutFocusRef.current = "";
       prevRoleRef.current = role;
@@ -789,6 +831,8 @@ export default function MapView() {
     const auto = new Set(board.autoRuledOut ?? []);
     const canMark = role === "seeker" && phase === "seeking";
     board.stations.forEach((st, i) => {
+      // During endgame only the hiding zone matters; stations outside it stay hidden under the grey.
+      if (phase === "endgame" && haversineMeters(st, hider) > zoneRadiusM + 1) return;
       if (mask[i] !== 1) {
         const manualZone = manual.has(st.id);
         const autoOut = auto.has(st.id);
@@ -833,8 +877,8 @@ export default function MapView() {
       marker.on("click", (ev: L.LeafletMouseEvent) => {
         L.DomEvent.stopPropagation(ev);
         const stState = useGame.getState();
-        if (stState.role === "hider" && stState.phase !== "ended") {
-          stState.setHider({ lat: st.lat, lng: st.lng });
+        if (stState.role === "hider" && (stState.phase === "seeking" || stState.phase === "moving")) {
+          stState.setHider({ lat: st.lat, lng: st.lng }, { stationId: st.id });
           stState.setPickMode(null);
         } else if (stState.role === "seeker" && stState.phase === "seeking") {
           stState.toggleStationRuledOut(st.id);
@@ -842,7 +886,7 @@ export default function MapView() {
       });
       marker.addTo(group);
     });
-  }, [board.mask, board.stations, board.manualRuledOut, board.autoRuledOut, role, phase]);
+  }, [board.mask, board.stations, board.manualRuledOut, board.autoRuledOut, role, phase, hider.lat, hider.lng, zoneRadiusM]);
 
   // Hider marker + hideout zone
   useEffect(() => {
@@ -852,22 +896,22 @@ export default function MapView() {
       if (!hiderRef.current) {
         const m = L.marker([hider.lat, hider.lng], {
           icon: HIDER_ICON,
-          draggable: role === "hider" && phase !== "ended",
+          draggable: role === "hider" && (phase === "seeking" || phase === "moving"),
           zIndexOffset: 1100,
         }).addTo(map);
         m.on("dragend", () => {
           const ll = m.getLatLng();
-          const ok = useGame.getState().setHider({ lat: ll.lat, lng: ll.lng });
-          if (!ok) {
-            const cur = useGame.getState().hider;
-            m.setLatLng([cur.lat, cur.lng]);
-          }
+          useGame.getState().setHider({ lat: ll.lat, lng: ll.lng });
+          // Snap the marker back to the resolved station (including when it stays in the old
+          // station's overlapping zone and setHider keeps the current hideout unchanged).
+          const cur = useGame.getState().hider;
+          m.setLatLng([cur.lat, cur.lng]);
         });
         hiderRef.current = m;
       } else {
         hiderRef.current.setLatLng([hider.lat, hider.lng]);
         if (hiderRef.current.dragging) {
-          if (role === "hider" && phase !== "ended") hiderRef.current.dragging.enable();
+          if (role === "hider" && (phase === "seeking" || phase === "moving")) hiderRef.current.dragging.enable();
           else hiderRef.current.dragging.disable();
         }
       }
@@ -964,29 +1008,47 @@ export default function MapView() {
       <div ref={hostRef} className="leaflet-host game-map" aria-label="Live game board map" />
 
       {/* Board stats card */}
-      <div className="map-stats glass">
-        <div className="map-stats-top">
-          <span className="map-stats-kicker">Open station zones</span>
-          <span className={`mini-badge ${config.mode}`}>{modeMeta[config.mode]}</span>
+      {phase === "endgame" ? (
+        <div className="map-stats glass endgame">
+          <div className="map-stats-top">
+            <span className="map-stats-kicker">Endgame</span>
+            <span className={`mini-badge ${config.mode}`}>{modeMeta[config.mode]}</span>
+          </div>
+          <div className="map-stats-main">
+            <strong>Zone</strong>
+            <span>Search the {formatDistanceMeters(zoneRadiusM, config.units, 0)} hiding zone on foot</span>
+          </div>
+          <div className="map-stats-foot">
+            <span>
+              {config.center.label.split(",")[0]} · questions cleared · everything outside the zone is greyed out
+            </span>
+          </div>
         </div>
-        <div className="map-stats-main">
-          <strong>{remainingPct.toFixed(remainingPct < 10 ? 1 : 0)}%</strong>
-          <span>
-            {board.remaining} of {board.total} station zone{board.total === 1 ? "" : "s"} still open
-          </span>
+      ) : (
+        <div className="map-stats glass">
+          <div className="map-stats-top">
+            <span className="map-stats-kicker">Open station zones</span>
+            <span className={`mini-badge ${config.mode}`}>{modeMeta[config.mode]}</span>
+          </div>
+          <div className="map-stats-main">
+            <strong>{remainingPct.toFixed(remainingPct < 10 ? 1 : 0)}%</strong>
+            <span>
+              {board.remaining} of {board.total} station zone{board.total === 1 ? "" : "s"} still open
+            </span>
+          </div>
+          <div className="map-progress">
+            <div ref={boardPulseRef} className="map-progress-fill" style={{ width: `${Math.max(1.5, remainingPct)}%` }} />
+          </div>
+          <div className="map-stats-foot">
+            <span>
+              {config.center.label.split(",")[0]} ·{" "}
+              {hasBoundary && config.boundaryAreaSqMi ? `${Math.round(config.boundaryAreaSqMi).toLocaleString()} sq mi` : `${formatDistanceMeters(config.radiusKm * 2000, config.units, 0)} across`}
+              {showStationAreas ? ` · zones cover ${Math.round(zoneCoveragePct)}% of the board` : ""}
+            </span>
+            {showHider && <span className="hider-view-tag">HIDER VIEW · secret shown</span>}
+          </div>
         </div>
-        <div className="map-progress">
-          <div ref={boardPulseRef} className="map-progress-fill" style={{ width: `${Math.max(1.5, remainingPct)}%` }} />
-        </div>
-        <div className="map-stats-foot">
-          <span>
-            {config.center.label.split(",")[0]} ·{" "}
-            {hasBoundary && config.boundaryAreaSqMi ? `${Math.round(config.boundaryAreaSqMi).toLocaleString()} sq mi` : `${formatDistanceMeters(config.radiusKm * 2000, config.units, 0)} across`}
-            {showStationAreas ? ` · zones cover ${Math.round(zoneCoveragePct)}% of the board` : ""}
-          </span>
-          {showHider && <span className="hider-view-tag">HIDER VIEW · secret shown</span>}
-        </div>
-      </div>
+      )}
 
       {pickMode && (
         <div className="map-pick-banner">

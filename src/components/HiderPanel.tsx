@@ -181,10 +181,15 @@ export default function HiderPanel() {
             yellow station dot, drag the pin, or use a button below to switch to another possible station.
           </p>
           <div className="secret-actions">
-            <button type="button" className={`mini-btn ${pickMode === "hider" ? "active" : ""}`} onClick={() => setPickMode(pickMode === "hider" ? null : "hider")}>
+            <button
+              type="button"
+              className={`mini-btn ${pickMode === "hider" ? "active" : ""}`}
+              onClick={() => setPickMode(pickMode === "hider" ? null : "hider")}
+              disabled={phase === "endgame"}
+            >
               <Crosshair size={13} /> Pick station on map
             </button>
-            <button type="button" className="mini-btn" onClick={useMyLocation} disabled={locating}>
+            <button type="button" className="mini-btn" onClick={useMyLocation} disabled={locating || phase === "endgame"}>
               {locating ? <LoaderCircle size={13} className="spin" /> : <Navigation size={13} />} Nearest to me
             </button>
           </div>
@@ -393,7 +398,7 @@ export default function HiderPanel() {
           </section>
         )}
 
-        {phase === "seeking" && draws.length === 0 && !pendingQuestion && (
+        {(phase === "seeking" || phase === "endgame") && draws.length === 0 && !pendingQuestion && (
           <section className="end-section">
             <button type="button" className="btn ghost wide back-to-seek" onClick={() => setRole("seeker")}>
               <Eye size={16} /> Back to Seeker view

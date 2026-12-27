@@ -32,7 +32,7 @@ export default function GameHeader() {
   const [menuOpen, setMenuOpen] = useState(false);
 
   const now = getElapsedSec({ elapsedSec, clockRunning, clockStartedAt });
-  const isPaused = !clockRunning || phase !== "seeking";
+  const clockActive = phase === "seeking" || phase === "endgame";
   const place = config.center.label.split(",")[0];
 
   const leave = () => {
@@ -63,9 +63,9 @@ export default function GameHeader() {
       <div className="gh-center">
         <button
           type="button"
-          className={`clock-toggle ${clockRunning && phase === "seeking" ? "running" : ""}`}
+          className={`clock-toggle ${clockRunning && clockActive ? "running" : ""}`}
           onClick={() => (clockRunning ? pauseClock() : resumeClock())}
-          disabled={phase !== "seeking"}
+          disabled={!clockActive}
           title={phase === "moving" ? "Clock paused during Move" : clockRunning ? "Pause clock" : "Resume clock"}
           aria-label={clockRunning ? "Pause round clock" : "Resume round clock"}
         >
@@ -73,7 +73,17 @@ export default function GameHeader() {
         </button>
         <div className="clock-readout">
           <span className="clock-label">
-            {phase === "moving" ? "CLOCK PAUSED · MOVE IN PROGRESS" : phase === "ended" ? "ROUND ENDED" : clockRunning ? "ROUND CLOCK" : "CLOCK PAUSED"}
+            {phase === "moving"
+              ? "CLOCK PAUSED · MOVE IN PROGRESS"
+              : phase === "ended"
+                ? "ROUND ENDED"
+                : phase === "endgame"
+                  ? clockRunning
+                    ? "ENDGAME · CLOCK RUNNING"
+                    : "ENDGAME · CLOCK PAUSED"
+                  : clockRunning
+                    ? "ROUND CLOCK"
+                    : "CLOCK PAUSED"}
           </span>
           <strong className="mono">{formatClock(now)}</strong>
         </div>

@@ -2245,6 +2245,51 @@ h1 {
   line-height: 1.4;
   margin-top: 2px;
 }
+.endgame-entry {
+  margin-bottom: 12px;
+  padding: 10px 11px;
+  background: var(--cream);
+  border: 1.5px solid var(--ink);
+  border-radius: 13px;
+  box-shadow: 2px 2px 0 var(--ink);
+}
+.endgame-entry p {
+  margin-top: 7px;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--ink-soft);
+}
+.endgame-card {
+  padding: 16px 15px;
+  background: var(--ink);
+  color: #fff;
+  border-radius: 16px;
+  box-shadow: 3px 3px 0 rgba(18, 24, 38, 0.25);
+}
+.endgame-kicker {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  letter-spacing: 0.1em;
+  color: var(--lime);
+}
+.endgame-card h2 {
+  margin-top: 6px;
+  font-family: var(--font-display);
+  font-size: 22px;
+  letter-spacing: -0.02em;
+}
+.endgame-card p {
+  margin-top: 8px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: rgba(255, 255, 255, 0.82);
+}
+.map-stats.endgame .map-stats-main strong {
+  font-size: 20px;
+}
 .expert-strip {
   display: flex;
   align-items: flex-start;

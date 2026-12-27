@@ -6,6 +6,7 @@ import {
   ChevronRight,
   Clock,
   Eye,
+  Flag,
   Info,
   Layers,
   LoaderCircle,
@@ -34,7 +35,7 @@ import {
   ordinal,
 } from "../data/questions";
 import { repeatCountFor } from "../lib/pending";
-import { formatShortDuration } from "../lib/geo";
+import { SIZE_META, formatDistanceMeters, formatShortDuration } from "../lib/geo";
 import type { Category, PendingQuestion, QuestionDef, QuestionRecord } from "../types";
 import QuestionComposer from "./QuestionComposer";
 import AnswerOptions from "./AnswerOptions";
@@ -80,6 +81,7 @@ export default function SeekerPanel() {
   const setRole = useGame((s) => s.setRole);
   const answerPending = useGame((s) => s.answerPending);
   const busy = useGame((s) => s.busy);
+  const enterEndgame = useGame((s) => s.enterEndgame);
   const pushToast = useGame((s) => s.pushToast);
 
   const expertAsked = useGame((s) => s.expertAsked);
@@ -125,7 +127,31 @@ export default function SeekerPanel() {
           </div>
         </div>
 
-        {pendingQuestion ? (
+        {phase === "seeking" && (
+          <div className="endgame-entry">
+            <button type="button" className="btn dark wide" onClick={() => enterEndgame()}>
+              <Flag size={15} /> Enter endgame
+            </button>
+            <p>
+              Only possible while the seekers are inside the hider&apos;s {formatDistanceMeters(SIZE_META[config.size].zoneRadiusM, config.units, 0)} hiding zone. Entering
+              clears all questions, zooms the map into the zone and greys out everything outside it.
+            </p>
+          </div>
+        )}
+
+        {phase === "endgame" ? (
+          <div className="endgame-card">
+            <span className="endgame-kicker">
+              <Flag size={13} /> ENDGAME
+            </span>
+            <h2>Search the hiding zone</h2>
+            <p>
+              All questions are cleared. The map is zoomed into the hider&apos;s{" "}
+              {formatDistanceMeters(SIZE_META[config.size].zoneRadiusM, config.units, 0)} hiding zone; everything outside it is greyed out.
+            </p>
+            <p>Search on foot — the round ends when the hider is found.</p>
+          </div>
+        ) : pendingQuestion ? (
           <PendingSeekerCard
             pending={pendingQuestion}
             busy={busy}
@@ -306,7 +332,7 @@ export default function SeekerPanel() {
           </>
         )}
 
-        <HistoryLog history={history} />
+        {phase !== "endgame" && <HistoryLog history={history} />}
       </div>
     </div>
   );
