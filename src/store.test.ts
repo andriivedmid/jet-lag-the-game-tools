@@ -430,17 +430,27 @@ describe("photo, field and manual answers", () => {
 
 describe("administrative divisions in the store", () => {
   it("Expert 2nd admin division auto-chops stations in other counties and keeps the hider's station", async () => {
-    const elems = STATIONS.map((st, i) => {
-      const id = Number(st.id.split("/")[1]);
-      const county = i === 2 || i === 3 ? "County B" : "County A";
-      const areas = [
-        { level: 2, id: "3600000002", name: "Countryland" },
-        { level: 4, id: "3600000004", name: "State X" },
-        { level: 6, id: county === "County A" ? "3600000100" : "3600000101", name: county },
-        { level: 8, id: `360000020${i}`, name: `City ${i}` },
-      ];
-      return { type: "node", id, tags: { name: st.name, admin_is_in: areas.map((a) => `{${a.level}:${a.name}|${a.id}}`).join(";") } };
+    const ring = (south: number, west: number, north: number, east: number) => [
+      { lat: south, lon: west },
+      { lat: south, lon: east },
+      { lat: north, lon: east },
+      { lat: north, lon: west },
+      { lat: south, lon: west },
+    ];
+    const rel = (id: number, level: number, name: string, box: Array<{ lat: number; lon: number }>) => ({
+      type: "relation",
+      id,
+      tags: { boundary: "administrative", admin_level: String(level), name },
+      members: [{ type: "way", role: "outer", geometry: box }],
     });
+    // County A covers Near A, Near B, Far B, Far C; County B covers Near C and Far A.
+    const relations = [
+      rel(2, 2, "Countryland", ring(37.74, -122.45, 37.81, -122.39)),
+      rel(4, 4, "State X", ring(37.74, -122.45, 37.81, -122.39)),
+      rel(100, 6, "County A", ring(37.75, -122.424, 37.79, -122.395)),
+      rel(101, 6, "County B", ring(37.775, -122.435, 37.795, -122.425)),
+      rel(200, 8, "City 0", ring(37.775, -122.425, 37.785, -122.415)),
+    ];
     const seekerAreas = [
       { level: 2, id: "3600000002", name: "Countryland" },
       { level: 4, id: "3600000004", name: "State X" },
@@ -451,9 +461,9 @@ describe("administrative divisions in the store", () => {
       "fetch",
       vi.fn(async (_url: unknown, init?: { body?: string }) => {
         const body = decodeURIComponent(String(init?.body ?? ""));
-        const elements = body.includes("admin_is_in")
-          ? elems
-          : seekerAreas.map((a) => ({ type: "area", id: Number(a.id), tags: { admin_level: String(a.level), name: a.name } }));
+        const elements = body.includes("is_in(")
+          ? seekerAreas.map((a) => ({ type: "area", id: Number(a.id), tags: { admin_level: String(a.level), name: a.name } }))
+          : relations;
         return new Response(JSON.stringify({ elements }), { status: 200, headers: { "Content-Type": "application/json" } });
       }),
     );

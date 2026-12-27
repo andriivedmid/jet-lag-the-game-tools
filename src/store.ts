@@ -2,6 +2,7 @@ import { create } from "zustand";
 import { createJSONStorage, persist, type StateStorage } from "zustand/middleware";
 import type {
   ActiveCurse,
+  AdminDivisionPreview,
   AnswerComputation,
   Bounds,
   CardDef,
@@ -66,13 +67,15 @@ export interface BoardState {
 }
 
 export interface MapPreview {
-  kind: "radar" | "thermo" | "poi";
+  kind: "radar" | "thermo" | "poi" | "admin";
   center?: LatLng;
   radiusM?: number;
   from?: LatLng;
   to?: LatLng;
   pois?: PoiFeature[];
   poisTruncated?: boolean;
+  adminRank?: number;
+  divisions?: AdminDivisionPreview[];
 }
 
 export interface Flags {
@@ -664,6 +667,7 @@ export const useGame = create<GameStore>()(
             history: [...cur.history, record],
             selectedDefId: null,
             busy: null,
+            mapPreview: null,
             ...(draws.length > 0 && cur.autoAnswer ? { role: "hider" as Role } : {}),
           });
           return true;
@@ -712,6 +716,7 @@ export const useGame = create<GameStore>()(
           lastQuestionAt: { ...pq.at },
           history: [...s.history, record],
           busy: null,
+          mapPreview: null,
         });
         get().pushToast("info", "Question vetoed", "No answer, no cards — the hider burned a Veto.");
         return true;
@@ -782,6 +787,7 @@ export const useGame = create<GameStore>()(
           pendingQuestion: replacement,
           history: [...s.history, record],
           busy: null,
+          mapPreview: null,
         });
         get().pushToast("info", "Randomized!", replacement.prompt);
         return true;

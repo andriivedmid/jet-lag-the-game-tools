@@ -84,8 +84,18 @@ export const MODE_META: Record<
 const D = allDistanceOptions();
 export const DISTANCE_OPTIONS_LOOKUP = D;
 
-function ordinal(n: number): string {
+export function ordinal(n: number): string {
   return n === 1 ? "1st" : n === 2 ? "2nd" : n === 3 ? "3rd" : `${n}th`;
+}
+
+/** Clear wording for an admin-division question once the seekers' actual division is known. */
+export function adminDivisionPrompt(rank: number, seekerArea?: { name: string; level: number } | null): string {
+  if (rank === 0) return "Is your country the same as mine?";
+  const ord = ordinal(rank);
+  if (!seekerArea) {
+    return `My ${ord} administrative division isn't mapped on OpenStreetMap. Is yours also unmapped (so we're both at “none”)?`;
+  }
+  return `Is your ${ord} administrative division the same as mine — ${seekerArea.name} (OSM admin level ${seekerArea.level})?`;
 }
 
 function promptFor(def: QuestionDef, units: Units, customLabel?: string): string {

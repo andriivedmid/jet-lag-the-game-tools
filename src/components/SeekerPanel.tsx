@@ -31,6 +31,7 @@ import {
   askKeyFor,
   getDefsFor,
   isAutoComputableKind,
+  ordinal,
 } from "../data/questions";
 import { repeatCountFor } from "../lib/pending";
 import { formatShortDuration } from "../lib/geo";
@@ -270,7 +271,11 @@ export default function SeekerPanel() {
                                 {def.kind === "poi-match" && def.poi ? "Auto-solved from OpenStreetMap" : null}
                                 {def.kind === "poi-measure" && def.poi ? "Auto-solved from OpenStreetMap" : null}
                                 {def.kind === "tentacle" && def.poi ? "Auto-solved from OpenStreetMap" : null}
-                                {isAdmin ? (def.adminRank === 0 ? "Auto-solved · same country" : `Auto-solved · same ${def.adminRank === 1 ? "1st" : def.adminRank === 2 ? "2nd" : def.adminRank === 3 ? "3rd" : "4th"} admin division`) : null}
+                                {isAdmin
+                                  ? def.adminRank === 0
+                                    ? "Auto-solved · same country"
+                                    : `Auto-solved · lights up ${ordinal(def.adminRank ?? 1)} admin divisions on the map`
+                                  : null}
                               </em>
                             </span>
                             <span className="q-row-end">

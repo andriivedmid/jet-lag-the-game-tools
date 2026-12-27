@@ -199,34 +199,49 @@ describe("administrative divisions & country", () => {
     { id: "node/104", name: "Delta", lat: 37.77, lng: -122.44, kind: "ferry" },
   ];
 
-  function convNode(id: number, name: string, areas: AdminArea[]) {
+  function boxRing(south: number, west: number, north: number, east: number) {
+    return [
+      { lat: south, lon: west },
+      { lat: south, lon: east },
+      { lat: north, lon: east },
+      { lat: north, lon: west },
+      { lat: south, lon: west },
+    ];
+  }
+
+  function adminRelation(area: AdminArea, ring: Array<{ lat: number; lon: number }>) {
     return {
-      type: "node",
-      id,
-      tags: { name, admin_is_in: areas.map((a) => `{${a.level}:${a.name}|${a.id}}`).join(";") },
+      type: "relation",
+      id: Number(area.id) - 3_600_000_000,
+      tags: { boundary: "administrative", admin_level: String(area.level), name: area.name },
+      members: [{ type: "way", role: "outer", geometry: ring }],
     };
   }
 
+  // Polygons matching the intended memberships: Alpha (37.78,-122.42), Beta (37.76,-122.43),
+  // Gamma (37.79,-122.41); Delta (37.77,-122.44) intentionally lies outside every area.
+  const adminRelations = [
+    adminRelation(COUNTRY, boxRing(37.755, -122.436, 37.786, -122.409)),
+    adminRelation(NORTH, boxRing(37.754, -122.437, 37.786, -122.409)),
+    adminRelation(NEIGHBOR, boxRing(37.786, -122.416, 37.796, -122.405)),
+    adminRelation(SOUTH, boxRing(37.785, -122.417, 37.797, -122.404)),
+    adminRelation(ALPHA_COUNTY, boxRing(37.777, -122.423, 37.783, -122.417)),
+    adminRelation(ALPHA_CITY, boxRing(37.777, -122.423, 37.783, -122.417)),
+    adminRelation(BETA_COUNTY, boxRing(37.758, -122.433, 37.762, -122.427)),
+    adminRelation(BETA_CITY, boxRing(37.758, -122.433, 37.762, -122.427)),
+    adminRelation(GAMMA_COUNTY, boxRing(37.788, -122.413, 37.792, -122.408)),
+    adminRelation(GAMMA_CITY, boxRing(37.788, -122.413, 37.792, -122.408)),
+  ];
+
   function mockAdminFetch(seekerAreas: AdminArea[]) {
-    const elements = [
-      convNode(101, "Alpha", [COUNTRY, NORTH, ALPHA_COUNTY, ALPHA_CITY]),
-      convNode(102, "Beta", [COUNTRY, NORTH, BETA_COUNTY, BETA_CITY]),
-      convNode(103, "Gamma", [NEIGHBOR, SOUTH, GAMMA_COUNTY, GAMMA_CITY]),
-      // Delta (node/104) intentionally has no admin data → must never be eliminated.
-    ];
     vi.stubGlobal(
       "fetch",
       vi.fn(async (_url: unknown, init?: { body?: string }) => {
         const body = decodeURIComponent(String(init?.body ?? ""));
-        if (body.includes("admin_is_in")) {
-          return new Response(JSON.stringify({ elements }), { status: 200, headers: { "Content-Type": "application/json" } });
-        }
-        const pointEls = seekerAreas.map((a) => ({
-          type: "area",
-          id: Number(a.id),
-          tags: { admin_level: String(a.level), name: a.name },
-        }));
-        return new Response(JSON.stringify({ elements: pointEls }), { status: 200, headers: { "Content-Type": "application/json" } });
+        const elements = body.includes("is_in(")
+          ? seekerAreas.map((a) => ({ type: "area", id: Number(a.id), tags: { admin_level: String(a.level), name: a.name } }))
+          : adminRelations;
+        return new Response(JSON.stringify({ elements }), { status: 200, headers: { "Content-Type": "application/json" } });
       }),
     );
   }

@@ -11,15 +11,23 @@ import {
   RefreshCw,
   Sparkles,
 } from "lucide-react";
-import { useGame, askBlockReason, bannedCategoriesOf } from "../store";
-import { CATEGORY_META, POI_META, WEATHER_META, isAutoComputableKind } from "../data/questions";
+import { useGame, askBlockReason, bannedCategoriesOf, type MapPreview } from "../store";
+import { CATEGORY_META, POI_META, WEATHER_META, adminDivisionPrompt, isAutoComputableKind, ordinal } from "../data/questions";
 import { buildPending, type PendingBuildState } from "../lib/pending";
-import { fetchPois, fetchPointAdmins, fetchStationAdmins, getWeatherTable, type PoiResult } from "../lib/external";
-import type { AdminArea } from "../types";
-import { adminDivisionFor } from "../lib/external";
+import {
+  adminAreaKey,
+  adminDivisionFor,
+  fetchAdminGeometries,
+  fetchPois,
+  fetchPointAdmins,
+  fetchStationAdmins,
+  getWeatherTable,
+  type PoiResult,
+} from "../lib/external";
+import type { AdminArea, AdminDivisionPreview, QuestionDef } from "../types";
+import type { BoundaryRing } from "../lib/boundary";
 import { formatCoord, formatDistanceMeters, haversineMeters } from "../lib/geo";
 import { pendingUsesManualInput, rewardPreviewLines } from "../lib/solver";
-import type { QuestionDef } from "../types";
 
 export default function QuestionComposer({ def }: { def: QuestionDef }) {
   const config = useGame((s) => s.config)!;
@@ -46,11 +54,17 @@ export default function QuestionComposer({ def }: { def: QuestionDef }) {
     result: null,
   });
   const [weatherState, setWeatherState] = useState<{ loading: boolean; error: string | null }>({ loading: false, error: null });
-  const [adminState, setAdminState] = useState<{ loading: boolean; error: string | null; seekerAreas: AdminArea[] | null }>({
-    loading: false,
-    error: null,
-    seekerAreas: null,
-  });
+  const [adminState, setAdminState] = useState<{
+    loading: boolean;
+    error: string | null;
+    seekerAreas: AdminArea[] | null;
+    stationAdmins: Array<AdminArea[] | null> | null;
+  }>({ loading: false, error: null, seekerAreas: null, stationAdmins: null });
+  const [adminGeoState, setAdminGeoState] = useState<{
+    loading: boolean;
+    error: string | null;
+    ringsById: Record<string, BoundaryRing[]> | null;
+  }>({ loading: false, error: null, ringsById: null });
   const [adminRetry, setAdminRetry] = useState(0);
 
   const prevAnchor = lastQuestionAt ?? config.seekerStart;
@@ -71,6 +85,79 @@ export default function QuestionComposer({ def }: { def: QuestionDef }) {
   }, [def.custom, customDistance, config.units]);
 
   const pending = useMemo(() => buildPending(def, baseState, custom ? { meters: custom.meters, label: custom.label } : undefined), [def, baseState, custom]);
+
+  const adminRank = def.kind === "admin-match" ? def.adminRank ?? 0 : 0;
+  const adminSeekerArea = useMemo(
+    () => (def.kind === "admin-match" && adminState.seekerAreas ? adminDivisionFor(adminState.seekerAreas, adminRank) : null),
+    [def.kind, adminRank, adminState.seekerAreas],
+  );
+  const adminDivisions = useMemo<AdminArea[]>(() => {
+    if (def.kind !== "admin-match" || adminRank === 0 || !adminState.stationAdmins) return [];
+    const map = new Map<string, AdminArea>();
+    const add = (a: AdminArea | null) => {
+      if (!a) return;
+      const k = adminAreaKey(a);
+      if (!map.has(k)) map.set(k, a);
+    };
+    add(adminSeekerArea);
+    for (const hierarchy of adminState.stationAdmins) add(hierarchy ? adminDivisionFor(hierarchy, adminRank) : null);
+    return [...map.values()].sort((a, b) => a.name.localeCompare(b.name) || a.level - b.level);
+  }, [def.kind, adminRank, adminState.stationAdmins, adminSeekerArea]);
+
+  const adminDataReady =
+    def.kind === "admin-match" && !adminState.loading && !adminState.error && adminState.stationAdmins !== null && adminState.seekerAreas !== null;
+  const adminGeoBlocked =
+    def.kind === "admin-match" && adminRank > 0 && adminDivisions.length > 0 && (adminGeoState.loading || !!adminGeoState.error || adminGeoState.ringsById === null);
+  const adminBlocked = def.kind === "admin-match" && (!adminDataReady || adminGeoBlocked);
+
+  const adminPreview = useMemo<MapPreview | null>(() => {
+    if (!adminDataReady || adminGeoBlocked || !adminState.stationAdmins || adminState.error || adminGeoState.error) return null;
+    if (def.kind !== "admin-match" || adminRank === 0 || !adminDivisions.length) return null;
+    const ringsById = adminGeoState.ringsById ?? {};
+    const seekerKey = adminAreaKey(adminSeekerArea);
+    const sums = new Map<string, { lat: number; lng: number; n: number }>();
+    board.stations.forEach((st, i) => {
+      const hierarchy = adminState.stationAdmins![i];
+      const area = hierarchy ? adminDivisionFor(hierarchy, adminRank) : null;
+      if (!area) return;
+      const k = adminAreaKey(area);
+      const cur = sums.get(k) ?? { lat: 0, lng: 0, n: 0 };
+      cur.lat += st.lat;
+      cur.lng += st.lng;
+      cur.n += 1;
+      sums.set(k, cur);
+    });
+    const divisions: AdminDivisionPreview[] = adminDivisions.map((area) => {
+      const k = adminAreaKey(area);
+      const s = sums.get(k);
+      return {
+        id: area.id,
+        name: area.name,
+        level: area.level,
+        isSeeker: k === seekerKey,
+        rings: ringsById[area.id] ?? [],
+        labelAt: s && s.n ? { lat: s.lat / s.n, lng: s.lng / s.n } : k === seekerKey ? { lat: seeker.lat, lng: seeker.lng } : undefined,
+      };
+    });
+    return { kind: "admin", adminRank, divisions };
+  }, [
+    adminDataReady,
+    adminGeoBlocked,
+    adminState.stationAdmins,
+    adminState.error,
+    adminGeoState.error,
+    adminGeoState.ringsById,
+    def.kind,
+    adminRank,
+    adminDivisions,
+    adminSeekerArea,
+    board.stations,
+    seeker.lat,
+    seeker.lng,
+  ]);
+
+  const adminPromptText = def.kind === "admin-match" && adminDataReady ? adminDivisionPrompt(adminRank, adminSeekerArea) : pending.prompt;
+
   const distM = pending.params.radiusM ?? pending.params.distanceM ?? 0;
   const isThermo = def.kind === "thermometer";
   const thermometerOk = !isThermo || traveledM + 1 >= distM;
@@ -143,22 +230,72 @@ export default function QuestionComposer({ def }: { def: QuestionDef }) {
   // Preload station + seeker administrative hierarchies
   useEffect(() => {
     if (def.kind !== "admin-match") {
-      setAdminState({ loading: false, error: null, seekerAreas: null });
+      setAdminState({ loading: false, error: null, seekerAreas: null, stationAdmins: null });
+      setAdminGeoState({ loading: false, error: null, ringsById: null });
       return;
     }
     let cancelled = false;
-    setAdminState({ loading: true, error: null, seekerAreas: null });
+    setAdminState({ loading: true, error: null, seekerAreas: null, stationAdmins: null });
+    setAdminGeoState({ loading: false, error: null, ringsById: null });
     Promise.all([fetchStationAdmins(board.stations, board.bounds), fetchPointAdmins(seeker)])
-      .then(([, seekerAreas]) => {
-        if (!cancelled) setAdminState({ loading: false, error: null, seekerAreas });
+      .then(([stationAdmins, seekerAreas]) => {
+        if (!cancelled) setAdminState({ loading: false, error: null, seekerAreas, stationAdmins });
       })
       .catch((err: unknown) => {
-        if (!cancelled) setAdminState({ loading: false, error: err instanceof Error ? err.message : "Administrative boundaries are unavailable right now.", seekerAreas: null });
+        if (!cancelled) {
+          setAdminState({
+            loading: false,
+            error: err instanceof Error ? err.message : "Administrative boundaries are unavailable right now.",
+            seekerAreas: null,
+            stationAdmins: null,
+          });
+        }
       });
     return () => {
       cancelled = true;
     };
   }, [def.kind, board.stations, board.bounds, seeker.lat, seeker.lng, adminRetry]);
+
+  // Load boundary polygons for the divisions at this question's rank so they light up on the map.
+  useEffect(() => {
+    if (def.kind !== "admin-match") {
+      setAdminGeoState({ loading: false, error: null, ringsById: null });
+      return;
+    }
+    if (adminState.loading || adminState.error || !adminState.stationAdmins) return;
+    if (adminRank === 0 || !adminDivisions.length) {
+      setAdminGeoState({ loading: false, error: null, ringsById: {} });
+      return;
+    }
+    let cancelled = false;
+    setAdminGeoState({ loading: true, error: null, ringsById: null });
+    fetchAdminGeometries(adminDivisions, config.center)
+      .then((ringsById) => {
+        if (!cancelled) setAdminGeoState({ loading: false, error: null, ringsById });
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          setAdminGeoState({
+            loading: false,
+            error: err instanceof Error ? err.message : "Couldn't load administrative division boundaries.",
+            ringsById: null,
+          });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    def.kind,
+    adminRank,
+    adminDivisions,
+    adminState.loading,
+    adminState.error,
+    adminState.stationAdmins,
+    config.center.lat,
+    config.center.lng,
+    adminRetry,
+  ]);
 
   const retryAdmin = () => setAdminRetry((t) => t + 1);
 
@@ -178,19 +315,28 @@ export default function QuestionComposer({ def }: { def: QuestionDef }) {
       setMapPreview({ kind: "poi", pois: sorted.slice(0, 320), poisTruncated: poiState.result.truncated });
     } else if (def.kind === "tentacle" && pending.params.radiusM) {
       setMapPreview({ kind: "radar", center: seeker, radiusM: pending.params.radiusM });
+    } else if (def.kind === "admin-match") {
+      // Kept on the map while the question is pending; store clears it when answered/vetoed.
+      setMapPreview(adminPreview);
     } else {
       setMapPreview(null);
     }
-  }, [def.kind, pending.params.radiusM, seeker, prevAnchor, needPoi, poiState.result, setMapPreview]);
+  }, [def.kind, pending.params.radiusM, seeker, prevAnchor, needPoi, poiState.result, setMapPreview, adminPreview]);
 
+  // Leaving the composer normally clears the division highlight; keep it only when the
+  // admin question was actually asked (its pending card stays on screen until answered).
   useEffect(() => {
-    return () => setMapPreview(null);
-  }, [def.id, setMapPreview]);
+    return () => {
+      const st = useGame.getState();
+      if (st.mapPreview?.kind !== "admin") return;
+      if (st.pendingQuestion?.kind === "admin-match") return;
+      st.setMapPreview(null);
+    };
+  }, [def.id]);
 
   const loadingPoi = needPoi && poiState.loading;
   const poiError = needPoi && poiState.error;
   const weatherBlocked = def.kind === "weather" && (weatherState.loading || !!weatherState.error);
-  const adminBlocked = def.kind === "admin-match" && (adminState.loading || !!adminState.error);
   const customInvalid = !!def.custom && (!custom || !custom.valid);
   const canAsk = !blocked && !banned && !blockReason && thermometerOk && !loadingPoi && !poiError && !weatherBlocked && !adminBlocked && !customInvalid;
 
@@ -204,14 +350,20 @@ export default function QuestionComposer({ def }: { def: QuestionDef }) {
   else if (poiError) disabledWhy = poiError;
   else if (def.kind === "weather" && weatherState.loading) disabledWhy = "Reading live weather over the board…";
   else if (def.kind === "weather" && weatherState.error) disabledWhy = weatherState.error;
-  else if (def.kind === "admin-match" && adminState.loading) disabledWhy = "Looking up administrative boundaries for every station…";
   else if (def.kind === "admin-match" && adminState.error) disabledWhy = adminState.error;
+  else if (def.kind === "admin-match" && adminGeoState.error) disabledWhy = adminGeoState.error;
+  else if (def.kind === "admin-match" && adminGeoBlocked) disabledWhy = "Highlighting administrative divisions on the map…";
+  else if (def.kind === "admin-match" && !adminDataReady) disabledWhy = "Looking up administrative boundaries for every station…";
 
   const handleAsk = async () => {
     if (!canAsk) return;
     const fresh = useGame.getState();
     const pq = buildPending(def, { config, seeker: fresh.seeker, lastQuestionAt: fresh.lastQuestionAt, history: fresh.history, expertAsked: fresh.expertAsked }, custom ? { meters: custom.meters, label: custom.label } : undefined);
+    if (pq.kind === "admin-match") pq.prompt = adminPromptText;
     askQuestion(pq);
+    // askQuestion clears stale previews; restore the division highlight so the asked
+    // admin question stays lit while the hider answers it.
+    if (pq.kind === "admin-match" && adminPreview) setMapPreview(adminPreview);
     if (fresh.autoAnswer) {
       if (isAutoComputableKind(pq.kind, !!pq.params.poiKey)) {
         await answerPending();
@@ -248,7 +400,7 @@ export default function QuestionComposer({ def }: { def: QuestionDef }) {
 
       <div className="prompt-card">
         <span className="prompt-label">ASK THE HIDER</span>
-        <p className="prompt-text">“{pending.prompt}”</p>
+        <p className="prompt-text">“{adminPromptText}”</p>
         <div className="reward-lines">
           {rewardLines.map((line, i) => (
             <span key={i} className={`reward-line ${isExpert && i === 1 && rewardLines.length > 1 ? "penalty" : ""}`}>
@@ -322,32 +474,51 @@ export default function QuestionComposer({ def }: { def: QuestionDef }) {
       )}
 
       {def.kind === "admin-match" && (
-        <div className={`data-status ${adminState.error ? "error" : adminState.loading ? "loading" : "ok"}`}>
-          {adminState.loading && (
+        <div
+          className={`data-status ${adminState.error || adminGeoState.error ? "error" : !adminDataReady || adminGeoBlocked ? "loading" : "ok"}`}
+        >
+          {!adminState.error && !adminGeoState.error && (!adminDataReady || adminGeoBlocked) && (
             <>
               <LoaderCircle size={16} className="spin" />
-              <span>Looking up administrative boundaries from OpenStreetMap for all {board.stations.length} stations and the seekers&apos; spot… (first time can take ~15 s)</span>
-            </>
-          )}
-          {!adminState.loading && !adminState.error && adminState.seekerAreas && (
-            <>
-              <CheckCircle2 size={16} />
               <span>
-                Administrative boundaries ready.{" "}
-                {(() => {
-                  const rank = def.adminRank ?? 0;
-                  const area = adminDivisionFor(adminState.seekerAreas, rank);
-                  return area
-                    ? `Seekers: ${area.name} (OSM admin level ${area.level}). Stations outside it will be eliminated on a No.`
-                    : `No ${rank === 0 ? "country" : "division at this rank"} is mapped for the seekers' spot — candidates with a mapped area will be eliminated on a No.`;
-                })()}
+                {adminState.loading || !adminDataReady
+                  ? `Looking up administrative boundaries from OpenStreetMap for all ${board.stations.length} stations and the seekers' spot… (first time can take ~15 s)`
+                  : `Lighting up ${adminDivisions.length} administrative division${adminDivisions.length === 1 ? "" : "s"} on the map…`}
               </span>
             </>
           )}
-          {adminState.error && (
+          {adminDataReady && !adminGeoBlocked && !adminGeoState.error && (
+            <>
+              <CheckCircle2 size={16} />
+              <span>
+                <strong>Your {adminRank === 0 ? "country" : `${ordinal(adminRank)} admin division`}:</strong>{" "}
+                {adminRank === 0
+                  ? adminSeekerArea?.name ?? "not mapped"
+                  : adminSeekerArea
+                    ? `${adminSeekerArea.name} (OSM admin level ${adminSeekerArea.level})`
+                    : "none mapped"}
+                {adminRank > 0 && adminDivisions.length > 0 && (
+                  <>
+                    {" "}· {adminDivisions.length} division{adminDivisions.length === 1 ? "" : "s"} at this rank highlighted on the map:{" "}
+                    {adminDivisions.map((d, i) => (
+                      <span key={d.id} className={`admin-inline-item ${adminAreaKey(d) === adminAreaKey(adminSeekerArea) ? "seeker" : ""}`}>
+                        {d.name}
+                        {i < adminDivisions.length - 1 ? "," : ""}
+                      </span>
+                    ))}
+                  </>
+                )}
+                {adminRank > 0 && adminDivisions.length === 0 ? " · no divisions at this rank are mapped for the stations on this board." : ""}{" "}
+                {adminSeekerArea
+                  ? `On a Yes, stations in ${adminSeekerArea.name} stay; on a No, they are eliminated.`
+                  : "On a Yes, stations with no mapped division at this rank stay; on a No, they are eliminated."}
+              </span>
+            </>
+          )}
+          {(adminState.error || adminGeoState.error) && (
             <>
               <AlertTriangle size={16} />
-              <span>{adminState.error}</span>
+              <span>{adminState.error ?? adminGeoState.error}</span>
               <button type="button" className="mini-btn" onClick={retryAdmin}>
                 <RefreshCw size={13} /> Retry
               </button>

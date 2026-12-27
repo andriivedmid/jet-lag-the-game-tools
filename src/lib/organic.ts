@@ -8,7 +8,12 @@ export interface OrganicRenderResult {
   dataUrl: string;
   coveragePct: number;
   fullCoverage: boolean;
+  /** Alive station-zone union rings, in normalized grid coordinates (0..grid). */
   rings: Ring[];
+  /** Eliminated stations' zone union rings, in normalized grid coordinates (0..grid). */
+  deadRings: Ring[];
+  /** Grid size used for the rings; maps x/y to [0..grid] across the overlay bounds. */
+  grid: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -256,8 +261,10 @@ export function renderOrganicBoard(opts: OrganicOptions): OrganicRenderResult {
   const { rings, coverage, grid: U, bounds, widthKm, heightKm } = geo;
   const boundary = opts.boundary?.length ? opts.boundary : undefined;
   const fullCoverage = coverage >= 0.992;
+  const deadAlive = opts.stations.map((_s, i) => !opts.alive[i]);
+  const deadRings = deadAlive.some(Boolean) ? buildOrganicGeometry({ ...opts, alive: deadAlive }).rings : [];
   if (opts.noCanvas) {
-    return { dataUrl: "", coveragePct: coverage * 100, fullCoverage, rings };
+    return { dataUrl: "", coveragePct: coverage * 100, fullCoverage, rings, deadRings, grid: U };
   }
   const Pw = 1280;
   const Ph = Math.max(360, Math.min(1600, Math.round((Pw * heightKm) / widthKm)));
@@ -265,7 +272,7 @@ export function renderOrganicBoard(opts: OrganicOptions): OrganicRenderResult {
   canvas.width = Pw;
   canvas.height = Ph;
   const ctx = canvas.getContext("2d");
-  if (!ctx) return { dataUrl: "", coveragePct: coverage * 100, fullCoverage, rings };
+  if (!ctx) return { dataUrl: "", coveragePct: coverage * 100, fullCoverage, rings, deadRings, grid: U };
   const sx = Pw / U;
   const sy = Ph / U;
 
@@ -320,9 +327,7 @@ export function renderOrganicBoard(opts: OrganicOptions): OrganicRenderResult {
     // City-boundary boards: keep the board lightly tinted, draw alive station zones in lime and
     // eliminated stations' zones as dark hatched blobs. This reads much better at city scale
     // than darkening the whole city when only a few small 400 m zones exist.
-    const deadAlive = opts.stations.map((_s, i) => !opts.alive[i]);
-    const hasDead = deadAlive.some(Boolean);
-    const deadRings = hasDead ? buildOrganicGeometry({ ...opts, alive: deadAlive }).rings : [];
+    const hasDead = deadRings.length > 0;
     const deadPath = new Path2D();
     for (const ring of deadRings) {
       if (!ring.length) continue;
@@ -381,7 +386,7 @@ export function renderOrganicBoard(opts: OrganicOptions): OrganicRenderResult {
     ctx.lineWidth = 4.5;
     ctx.lineJoin = "round";
     ctx.stroke(boardPath);
-    return { dataUrl: canvas.toDataURL("image/png"), coveragePct: coverage * 100, fullCoverage, rings };
+    return { dataUrl: canvas.toDataURL("image/png"), coveragePct: coverage * 100, fullCoverage, rings, deadRings, grid: U };
   }
 
   if (fullCoverage) {
@@ -446,7 +451,7 @@ export function renderOrganicBoard(opts: OrganicOptions): OrganicRenderResult {
     ctx.stroke();
   }
 
-  return { dataUrl: canvas.toDataURL("image/png"), coveragePct: coverage * 100, fullCoverage, rings };
+  return { dataUrl: canvas.toDataURL("image/png"), coveragePct: coverage * 100, fullCoverage, rings, deadRings, grid: U };
 }
 
 export function aliveFromMask(maskBase64: string): Uint8Array {

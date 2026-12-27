@@ -5343,3 +5343,71 @@ h1 {
 .chip-emoji {
   line-height: 1;
 }
+
+/* ---------- Administrative division highlights ---------- */
+.map-legend.glass {
+  flex-wrap: wrap;
+  max-width: calc(100% - 28px);
+  row-gap: 5px;
+}
+.map-legend .admin-legend-head {
+  font-family: var(--font-mono);
+  font-size: 8.5px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  background: var(--ink);
+  color: var(--lime);
+  border-radius: 5px;
+  padding: 2px 5px;
+}
+.admin-swatch {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  flex: none;
+  border-radius: 3px;
+  border: 1.5px solid var(--ink);
+}
+.map-legend .admin-legend-item.seeker {
+  background: var(--lime-soft);
+  border: 1px solid rgba(18, 24, 38, 0.55);
+  border-radius: 6px;
+  padding: 1px 5px 1px 3px;
+}
+.admin-label-wrap {
+  width: 0 !important;
+  height: 0 !important;
+  background: transparent;
+  border: 0;
+}
+.admin-division-label {
+  display: inline-block;
+  transform: translate(-50%, -50%);
+  background: rgba(255, 253, 248, 0.95);
+  border: 1.5px solid var(--admin-color, #121826);
+  color: var(--ink);
+  font-family: var(--font-body, inherit);
+  font-size: 10px;
+  font-weight: 800;
+  line-height: 1.25;
+  padding: 2px 6px;
+  border-radius: 6px;
+  white-space: nowrap;
+  box-shadow: 2px 2px 0 rgba(18, 24, 38, 0.8);
+  pointer-events: none;
+}
+.admin-division-label.seeker {
+  border-width: 2.5px;
+  background: #fffdf8;
+  box-shadow: 3px 3px 0 var(--ink);
+}
+.data-status .admin-inline-item {
+  font-weight: 700;
+}
+.data-status .admin-inline-item.seeker {
+  background: var(--lime);
+  border: 1px solid var(--ink);
+  border-radius: 4px;
+  padding: 0 4px;
+  white-space: nowrap;
+}

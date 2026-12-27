@@ -6,8 +6,17 @@ import { useGame } from "../store";
 import type { MapPreview } from "../store";
 import { SIZE_META, decodeMask, formatCoord, formatDistanceMeters } from "../lib/geo";
 import { nearestStation, stationEmoji } from "../lib/external";
-import { renderOrganicBoard } from "../lib/organic";
+import { renderOrganicBoard, type Ring } from "../lib/organic";
+import { ordinal } from "../data/questions";
 import type { Mode } from "../types";
+
+const ADMIN_COLORS = ["#ff7a2f", "#2f6bff", "#0f9d82", "#a44cff", "#d18b00", "#e6457a", "#0095c7", "#5f8f00", "#c45a12", "#5540c7", "#1a8a5e", "#b9366a"];
+function adminColor(i: number): string {
+  return ADMIN_COLORS[i % ADMIN_COLORS.length];
+}
+function escapeHtml(s: string): string {
+  return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c] ?? c);
+}
 
 const SEEKER_ICON = L.divIcon({
   className: "leaflet-marker-clean",
@@ -44,10 +53,12 @@ export default function MapView() {
 
   const hostRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
-  const boardOverlayRef = useRef<L.ImageOverlay | null>(null);
+  const zoneGroupRef = useRef<L.LayerGroup | null>(null);
   const boardCircleRef = useRef<L.Circle | null>(null);
   const boundaryGroupRef = useRef<L.LayerGroup | null>(null);
   const stationGroupRef = useRef<L.LayerGroup | null>(null);
+  const lastHideoutFocusRef = useRef<string>("");
+  const prevRoleRef = useRef(role);
   const boardPulseRef = useRef<HTMLDivElement | null>(null);
   const seekerRef = useRef<L.Marker | null>(null);
   const hiderRef = useRef<L.Marker | null>(null);
@@ -68,6 +79,9 @@ export default function MapView() {
         boundary: config.boundary,
         bounds: board.bounds,
         zoneRadiusM,
+        // Zones are drawn as Leaflet vector polygons in the game map so borders stay
+        // razor-sharp at any zoom; only the ring geometry is needed here.
+        noCanvas: true,
       }),
     [board.mask, board.stations, config.center.lat, config.center.lng, config.radiusKm, config.boundary, hasBoundary, board.bounds, zoneRadiusM],
   );
@@ -88,6 +102,12 @@ export default function MapView() {
       minZoom: 2,
       maxZoom: 19,
     }).setView([config.center.lat, config.center.lng], 12);
+    map.createPane("zonePane");
+    map.getPane("zonePane")!.style.zIndex = "410";
+    map.createPane("boardPane");
+    map.getPane("boardPane")!.style.zIndex = "415";
+    map.createPane("adminPane");
+    map.getPane("adminPane")!.style.zIndex = "420";
     map.createPane("stationPane");
     map.getPane("stationPane")!.style.zIndex = "440";
     map.createPane("previewPane");
@@ -97,6 +117,7 @@ export default function MapView() {
       maxZoom: 19,
       attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
     }).addTo(map);
+    zoneGroupRef.current = L.layerGroup().addTo(map);
     stationGroupRef.current = L.layerGroup().addTo(map);
     previewGroupRef.current = L.layerGroup().addTo(map);
 
@@ -119,7 +140,7 @@ export default function MapView() {
       ro.disconnect();
       map.remove();
       mapRef.current = null;
-      boardOverlayRef.current = null;
+      zoneGroupRef.current = null;
       boardCircleRef.current = null;
       boundaryGroupRef.current = null;
       stationGroupRef.current = null;
@@ -448,6 +469,20 @@ export default function MapView() {
             <i className="legend-dot poi" /> POI
           </span>
         )}
+        {mapPreview?.kind === "admin" && (mapPreview.divisions?.length ?? 0) > 0 && (
+          <>
+            <span className="admin-legend-head">
+              {ordinal(mapPreview.adminRank ?? 1)} divisions
+            </span>
+            {mapPreview.divisions!.map((d, i) => (
+              <span key={d.id} className={`admin-legend-item ${d.isSeeker ? "seeker" : ""}`}>
+                <i className="admin-swatch" style={{ background: adminColor(i) }} />
+                {d.name}
+                {d.isSeeker ? " · yours" : ""}
+              </span>
+            ))}
+          </>
+        )}
       </div>
 
       {/* Map controls */}
@@ -524,6 +559,35 @@ function drawPreview(group: L.LayerGroup, preview: MapPreview) {
       marker.bindTooltip(f.name, { direction: "top", offset: [0, -5], className: "poi-tooltip", opacity: 1 });
       marker.addTo(group);
     }
+  }
+  if (preview.kind === "admin" && preview.divisions) {
+    preview.divisions.forEach((d, i) => {
+      const color = adminColor(i);
+      for (const ring of d.rings) {
+        const latlngs = [ring.outer, ...ring.holes].map((r) => r.map((p) => [p.lat, p.lng] as [number, number]));
+        L.polygon(latlngs, {
+          pane: "adminPane",
+          color,
+          weight: d.isSeeker ? 3.2 : 2,
+          opacity: 1,
+          fillColor: color,
+          fillOpacity: d.isSeeker ? 0.34 : 0.2,
+          interactive: false,
+          className: `admin-division${d.isSeeker ? " seeker" : ""}`,
+        }).addTo(group);
+      }
+      if (d.labelAt) {
+        L.marker([d.labelAt.lat, d.labelAt.lng], {
+          pane: "adminPane",
+          interactive: false,
+          icon: L.divIcon({
+            className: "admin-label-wrap",
+            html: `<span class="admin-division-label${d.isSeeker ? " seeker" : ""}" style="--admin-color:${color}">${escapeHtml(d.name)}</span>`,
+            iconSize: [0, 0],
+          }),
+        }).addTo(group);
+      }
+    });
   }
 }
 

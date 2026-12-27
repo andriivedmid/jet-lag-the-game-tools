@@ -1,12 +1,16 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  adminDivisionFor,
+  clearAdminCaches,
+  fetchAdminGeometries,
+  fetchStationAdmins,
   isInactiveStation,
   normalizeStations,
-  stationAdminQuery,
   stationKind,
   stationQuery,
   type OverpassElement,
 } from "./external";
+import type { AdminArea, Bounds, TransitStation } from "../types";
 
 function el(id: number, lat: number, lng: number, tags: Record<string, string>): OverpassElement {
   return { type: "node", id, lat, lon: lng, tags };
@@ -107,10 +111,76 @@ describe("Overpass selectors", () => {
     expect(stationQuery(bounds)).toContain('nwr["railway"~"^(station|halt)$"]');
     expect(stationQuery(bounds)).toContain('nwr["station"~"^(subway|light_rail|tram|train|monorail|ferry)$"]');
   });
+});
 
-  it("keeps tram stops out of the batched admin-hierarchy query to avoid timeouts", () => {
-    const admin = stationAdminQuery(bounds);
-    expect(admin).toContain("foreach.stations");
-    expect(admin).not.toContain("tram_stop");
+function boxRing(south: number, west: number, north: number, east: number) {
+  return [
+    { lat: south, lon: west },
+    { lat: south, lon: east },
+    { lat: north, lon: east },
+    { lat: north, lon: west },
+    { lat: south, lon: west },
+  ];
+}
+
+function adminRelation(id: number, level: number, name: string, ring: Array<{ lat: number; lon: number }>) {
+  return {
+    type: "relation",
+    id,
+    tags: { boundary: "administrative", admin_level: String(level), name },
+    members: [{ type: "way", role: "outer", geometry: ring }],
+  };
+}
+
+function areaElement(area: AdminArea) {
+  return { type: "area", id: Number(area.id), tags: { admin_level: String(area.level), name: area.name } };
+}
+
+describe("administrative divisions from local boundary geometry", () => {
+  const bounds: Bounds = { south: 37.74, west: -122.46, north: 37.81, east: -122.37 };
+  const stations: TransitStation[] = [
+    { id: "node/1", name: "Alpha", lat: 37.78, lng: -122.42, kind: "subway" },
+    { id: "node/2", name: "Beta", lat: 37.76, lng: -122.43, kind: "tram" },
+  ];
+  const COUNTRY: AdminArea = { level: 2, id: "3600000002", name: "Countryland" };
+  const STATE: AdminArea = { level: 4, id: "3600000003", name: "State" };
+  const COUNTY_A: AdminArea = { level: 6, id: "3600000600", name: "County A" };
+  const COUNTY_B: AdminArea = { level: 6, id: "3600000601", name: "County B" };
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    clearAdminCaches();
+  });
+
+  it("assigns stations from polygons, applies enclosing areas, and fetches missing preview geometry", async () => {
+    const relations = [
+      adminRelation(600, 6, "County A", boxRing(37.775, -122.425, 37.785, -122.415)),
+      adminRelation(601, 6, "County B", boxRing(37.755, -122.435, 37.765, -122.425)),
+      adminRelation(2, 2, "Countryland", boxRing(37.70, -122.50, 37.85, -122.30)),
+    ];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: unknown, init?: { body?: string }) => {
+        const body = decodeURIComponent(String(init?.body ?? ""));
+        const elements = body.includes("is_in(")
+          ? [COUNTRY, STATE, COUNTY_A].map(areaElement)
+          : body.includes('["boundary"')
+            ? relations.filter((r) => r.id !== 2) // Countryland's border doesn't touch the board bbox
+            : relations;
+        return new Response(JSON.stringify({ elements }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }),
+    );
+
+    const admins = await fetchStationAdmins(stations, bounds);
+    expect(admins[0]?.map((a) => a.name).sort()).toEqual(["Countryland", "County A", "State"]);
+    expect(admins[1]?.map((a) => a.name).sort()).toEqual(["Countryland", "County B", "State"]);
+    expect(adminDivisionFor(admins[0], 2)?.name).toBe("County A");
+    expect(adminDivisionFor(admins[1], 2)?.name).toBe("County B");
+    expect(adminDivisionFor(admins[0], 0)?.name).toBe("Countryland");
+
+    // Countryland's border did not touch the board scan, so preview geometry is fetched by relation id.
+    const geoms = await fetchAdminGeometries([COUNTRY, COUNTY_A], { lat: 37.772, lng: -122.419 });
+    expect(geoms[COUNTRY.id]?.length).toBeGreaterThan(0);
+    expect(geoms[COUNTY_A.id]?.length).toBeGreaterThan(0);
   });
 });

@@ -117,6 +117,16 @@ export interface PoiFeature {
   lng: number;
 }
 
+/** One administrative division highlighted on the map for an admin-matching question. */
+export interface AdminDivisionPreview {
+  id: string;
+  name: string;
+  level: number;
+  isSeeker?: boolean;
+  rings: BoundaryRing[];
+  labelAt?: LatLng;
+}
+
 export interface WeatherTable {
   bounds: Bounds;
   k: number;

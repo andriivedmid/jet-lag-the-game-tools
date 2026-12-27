@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { GameConfig, PendingQuestion } from "../types";
 import { buildPending, pendingFromReplacement, repeatCountFor } from "./pending";
-import { findDef, getDefsFor, getPrompt } from "../data/questions";
+import { adminDivisionPrompt, findDef, getDefsFor, getPrompt } from "../data/questions";
 import { boundsFor, makeCellCenters } from "./geo";
 import { askKeyFor } from "../data/questions";
 
@@ -116,6 +116,12 @@ describe("pending question builder", () => {
     expect(stdAdmin3.kind).toBe("admin-match");
     expect(buildPending(stdAdmin3, baseState).params.adminRank).toBe(3);
     expect(buildPending(stdAdmin3, baseState).prompt).toBe("Is your 3rd administrative division the same as mine?");
+    // The composer replaces the generic prompt with the seekers' actual division and OSM level.
+    expect(adminDivisionPrompt(2, { name: "Suffolk County", level: 6 })).toBe(
+      "Is your 2nd administrative division the same as mine — Suffolk County (OSM admin level 6)?",
+    );
+    expect(adminDivisionPrompt(2, null)).toContain("My 2nd administrative division isn't mapped");
+    expect(adminDivisionPrompt(0, null)).toBe("Is your country the same as mine?");
   });
 
   it("covers category menus by mode and size", () => {

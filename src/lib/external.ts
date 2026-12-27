@@ -12,7 +12,7 @@ import type {
 } from "../types";
 import { POI_META } from "../data/questions";
 import { boundsKey, haversineMeters } from "./geo";
-import { boundaryFromRelation, combineBoundaries, pointInBoundary, type BoundaryMember, type BoundaryRing, type CityBoundary } from "./boundary";
+import { boundaryFromRelation, combineBoundaries, padBounds, pointInBoundary, type BoundaryMember, type BoundaryRing, type CityBoundary } from "./boundary";
 
 export function fetchWithTimeout(input: string, init: RequestInit = {}, ms = 20000): Promise<Response> {
   const ctrl = new AbortController();
@@ -666,8 +666,8 @@ export function adminDivisionFor(areas: AdminArea[] | null | undefined, rank: nu
 }
 
 export function adminAreaKey(area: AdminArea | null): string {
-  // Station hierarchies come from Overpass `convert` (names only), while seeker hierarchies come
-  // from `is_in` (named areas with IDs). Compare by admin_level + name so both sources match.
+  // Station and seeker hierarchies both come from OSM boundaries now; compare by
+  // admin_level + name so duplicate area IDs/mirror variants still match reliably.
   return area ? `${area.level}|${area.name}` : "none";
 }
 
@@ -676,6 +676,8 @@ const pointAdminCache = new Map<string, Promise<AdminArea[]>>();
 export function clearAdminCaches(): void {
   stationAdminCache.clear();
   pointAdminCache.clear();
+  adminDivisionCache.clear();
+  adminScanCache.clear();
 }
 
 export async function fetchPointAdmins(p: LatLng): Promise<AdminArea[]> {
@@ -707,20 +709,96 @@ export async function fetchPointAdmins(p: LatLng): Promise<AdminArea[]> {
   return promise;
 }
 
-const stationAdminCache = new Map<string, Promise<Array<AdminArea[] | null>>>();
+// ---------------------------------------------------------------------------
+// Administrative division geometry + local membership lookup
+// ---------------------------------------------------------------------------
+// Instead of one slow Overpass `is_in` per station (hundreds of round-trips inside
+// `foreach`), fetch the administrative polygons around the board once and test
+// every station locally. The same geometry powers the map highlight preview.
+interface AdminDivisionGeometry {
+  area: AdminArea;
+  rings: BoundaryRing[];
+  bounds: Bounds;
+}
 
-export function stationAdminQuery(bounds: Bounds): string {
-  const bb = bboxStr(bounds);
-  return [
-    `[out:json][timeout:60];`,
-    `(${stationSelector(bb)})->.stations;`,
-    `foreach.stations->.st(`,
-    `  .st is_in->.areas;`,
-    `  area.areas${ADMIN_FILTER}->.admins;`,
-    `  convert node ::=::, ::id = id(), admin_is_in=admins.set("{" + t["admin_level"] + ":" + t["name"] + "}");`,
-    `  out tags;`,
-    `);`,
-  ].join("\n");
+const stationAdminCache = new Map<string, Promise<Array<AdminArea[] | null>>>();
+const adminDivisionCache = new Map<string, AdminDivisionGeometry>();
+const adminScanCache = new Map<string, Promise<string[]>>();
+
+function areaIdFromRelationId(relId: number): string {
+  return String(3_600_000_000 + relId);
+}
+
+function relationIdFromAreaId(areaId: string): number | null {
+  const n = Number(areaId);
+  if (!Number.isFinite(n) || !Number.isInteger(n) || n < 3_600_000_000) return null;
+  const relId = n - 3_600_000_000;
+  return relId > 0 ? relId : null;
+}
+
+function ingestAdminRelation(el: OverpassElement, centerHint: LatLng): string | null {
+  if (el.type !== "relation" || typeof el.id !== "number") return null;
+  const tags = el.tags ?? {};
+  const level = Number(tags.admin_level);
+  if (!Number.isFinite(level) || level < 2 || level > 10) return null;
+  const areaId = areaIdFromRelationId(el.id);
+  const name = tags.name || tags["name:en"] || `Area ${areaId}`;
+  const members = ((el as unknown as { members?: BoundaryMember[] }).members ?? []) as BoundaryMember[];
+  const boundary = boundaryFromRelation(members, centerHint);
+  if (!boundary || !boundary.rings.length) return null;
+  const area: AdminArea = { level, id: areaId, name };
+  adminDivisionCache.set(areaId, { area, rings: boundary.rings, bounds: boundary.bounds });
+  return areaId;
+}
+
+/** Admin relations whose boundaries touch the padded board bbox (fast single query, cached). */
+async function scanAdminDivisions(bounds: Bounds, centerHint: LatLng): Promise<string[]> {
+  const queryBounds = padBounds(bounds, 0.2);
+  const key = `${queryBounds.south.toFixed(4)},${queryBounds.west.toFixed(4)},${queryBounds.north.toFixed(4)},${queryBounds.east.toFixed(4)}`;
+  let promise = adminScanCache.get(key);
+  if (!promise) {
+    const bb = bboxStr(queryBounds);
+    const query = `[out:json][timeout:45];rel${ADMIN_FILTER}(${bb});out geom;`;
+    promise = runOverpass(query, 45000, { nonEmpty: true })
+      .then((elements) => {
+        const ids: string[] = [];
+        for (const el of elements) {
+          const id = ingestAdminRelation(el, centerHint);
+          if (id) ids.push(id);
+        }
+        return [...new Set(ids)];
+      })
+      .catch((err) => {
+        adminScanCache.delete(key);
+        throw err;
+      });
+    adminScanCache.set(key, promise);
+  }
+  return promise;
+}
+
+/**
+ * Return boundary rings for the given admin divisions (for map highlighting).
+ * Divisions already loaded by the board scan are served from cache; any missing ones
+ * (e.g. an enclosing county/state whose border doesn't touch the board bbox) are fetched by ID.
+ */
+export async function fetchAdminGeometries(areas: AdminArea[], centerHint: LatLng): Promise<Record<string, BoundaryRing[]>> {
+  const wanted = [...new Map(areas.map((a) => [a.id, a])).values()];
+  const missing = wanted.filter((a) => !adminDivisionCache.has(a.id) && relationIdFromAreaId(a.id) !== null);
+  if (missing.length) {
+    const relIds = [...new Set(missing.map((a) => relationIdFromAreaId(a.id)!).filter(Boolean))];
+    const relPart = relIds.length === 1 ? `rel(${relIds[0]});` : `(${relIds.map((id) => `rel(${id});`).join("")});`;
+    const query = `[out:json][timeout:45];${relPart}out geom;`;
+    const elements = await runOverpass(query, 45000, { nonEmpty: true });
+    for (const el of elements) ingestAdminRelation(el, centerHint);
+  }
+  const out: Record<string, BoundaryRing[]> = {};
+  for (const a of wanted) out[a.id] = adminDivisionCache.get(a.id)?.rings ?? [];
+  return out;
+}
+
+function boundsCenter(b: Bounds): LatLng {
+  return { lat: (b.south + b.north) / 2, lng: (b.west + b.east) / 2 };
 }
 
 /**
@@ -742,54 +820,33 @@ export async function fetchStationAdmins(stations: TransitStation[], bounds: Bou
 }
 
 async function fetchStationAdminsUncached(stations: TransitStation[], bounds: Bounds): Promise<Array<AdminArea[] | null>> {
-  const elements = await runOverpass(stationAdminQuery(bounds), 48000, { nonEmpty: true });
-  const byNodeId = new Map<string, AdminArea[]>();
-  const byName = new Map<string, AdminArea[]>();
-  for (const el of elements) {
-    const tags = el.tags ?? {};
-    const parsed = parseAdminString(tags.admin_is_in);
-    if (!parsed.length) continue;
-    if (el.type === "node" && typeof el.id === "number") {
-      const k = String(el.id);
-      if (!byNodeId.has(k)) byNodeId.set(k, parsed);
+  if (!stations.length) return [];
+  const centerHint = boundsCenter(bounds);
+  const ref = { lat: stations[0].lat, lng: stations[0].lng };
+  // Scan divisions whose borders touch the board bbox, and get the enclosing hierarchy
+  // of one point on the board. Any enclosing area whose border doesn't touch the bbox
+  // covers the entire bbox, so it applies to all stations.
+  const [scanIds, refAreas] = await Promise.all([scanAdminDivisions(bounds, centerHint), fetchPointAdmins(ref)]);
+  const scanSet = new Set(scanIds);
+  const scanned = scanIds.map((id) => adminDivisionCache.get(id)).filter((g): g is AdminDivisionGeometry => !!g);
+  const universal = refAreas.filter((a) => !scanSet.has(a.id));
+
+  return stations.map((st) => {
+    const found = new Map<string, AdminArea>();
+    for (const a of universal) {
+      const k = adminAreaKey(a);
+      if (!found.has(k)) found.set(k, a);
     }
-    const tagName = tags["name:en"] || tags.name;
-    if (tagName) {
-      const nk = normalizeStationName(tagName);
-      if (!byName.has(nk)) byName.set(nk, parsed);
+    for (const g of scanned) {
+      if (st.lat < g.bounds.south || st.lat > g.bounds.north || st.lng < g.bounds.west || st.lng > g.bounds.east) continue;
+      if (pointInBoundary(g.rings, st)) {
+        const k = adminAreaKey(g.area);
+        if (!found.has(k)) found.set(k, g.area);
+      }
     }
-  }
-  const resolved = stations.map((s): AdminArea[] | null => {
-    if (s.id.startsWith("node/")) {
-      const hit = byNodeId.get(s.id.slice(5));
-      if (hit) return hit;
-    }
-    return byName.get(normalizeStationName(s.name)) ?? null;
+    const list = [...found.values()];
+    return list.length ? list : null;
   });
-  // Tram stops are not part of the batched admin query (it would time out), so let
-  // unmatched tram stops inherit the hierarchy of the nearest station that has one.
-  // Other missing stations stay unknown on purpose (unknown stations are never eliminated).
-  if (stations.some((s, i) => s.kind === "tram" && !resolved[i])) {
-    const known = stations
-      .map((s, i) => ({ s, adm: resolved[i] }))
-      .filter((x): x is { s: TransitStation; adm: AdminArea[] } => !!x.adm);
-    if (known.length) {
-      return stations.map((s, i) => {
-        if (resolved[i] || s.kind !== "tram") return resolved[i];
-        let best: AdminArea[] | null = null;
-        let bestD = 1500;
-        for (const k of known) {
-          const d = haversineMeters(s, k.s);
-          if (d < bestD) {
-            bestD = d;
-            best = k.adm;
-          }
-        }
-        return best;
-      });
-    }
-  }
-  return resolved;
 }
 
 // ---------------------------------------------------------------------------

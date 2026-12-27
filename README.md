@@ -69,17 +69,19 @@ The seeker panel presents the full official question menu for the chosen mode an
 
 ### Administrative divisions & country — how they work
 
-- The app asks Overpass for the full administrative hierarchy of every station on the board in one batched query (`is_in` + `convert`), and for the seekers' point separately.
-- Hierarchy entries include `admin_level` and name (e.g. United States → California → San Francisco).
+- The app fetches the administrative boundary polygons around the board from Overpass once (a single geometry query, not a per-station `is_in` loop), then determines every station's hierarchy locally by point-in-polygon. Enclosing areas that don't touch the board bounding box (country/state) come from one `is_in` lookup at a station point and apply to the whole board; the seekers' hierarchy comes from their own `is_in` lookup.
+- Hierarchy entries include `admin_level` and name (e.g. United States → Massachusetts → Suffolk County → Boston).
 - **Foreign country** matches `admin_level=2` (country).
 - **1st–4th administrative division** uses one division per distinct OSM `admin_level` above country, in ascending order:
-  - 1st = lowest level above country (e.g. state/region, level 4)
-  - 2nd = next distinct level (e.g. county or city-county, level 6)
+  - 1st = lowest level above country (e.g. state/region or city with special status, level 4)
+  - 2nd = next distinct level (e.g. county or district, level 6/10)
   - 3rd = next (e.g. city/borough, level 8)
   - 4th = next (e.g. ward/neighbourhood, level 10)
   - If a point lies in overlapping same-level areas (e.g. consolidated city + county), a deterministic canonical one is chosen (shortest name) so ranks stay stable.
-  - If a division does not exist for that point, it's “none mapped”. A station in a different county/city/country than the seekers is eliminated on a No / kept on a Yes; stations whose hierarchy couldn't be fetched are never eliminated.
-- This is cached per board, so only the first administrative question waits for the Overpass lookup (~10–20 s); later admin questions are instant.
+  - If a division does not exist for that point, it's “none mapped”. On a **Yes**, only stations in the same division as the seekers remain; on a **No**, stations in the seekers' division are eliminated (stations in other divisions and unmapped stations remain). Stations whose hierarchy couldn't be resolved are never eliminated.
+- **Clear question wording:** admin questions aren't left as vague “1st/2nd administrative division” prompts. The composer shows the seekers' actual division name and OSM admin level (or “none mapped”), the prompt names it (“Is your 2nd administrative division the same as mine — Suffolk County (OSM admin level 6)?”), and that same prompt is stored with the asked question for the hider.
+- **Map highlights:** selecting or asking an admin-division question lights up every division at that rank that contains a station (or the seekers' spot) on the map — each division gets its own colour and label, the seekers' division gets a stronger outline and “· yours” in the legend. The polygons are cached and stay lit while the question is pending, then clear when it is answered, vetoed or randomized. Country questions (rank 0) don't draw polygons.
+- Results are cached per board; only the first administrative question waits for the Overpass queries.
 
 ### Other rules
 
