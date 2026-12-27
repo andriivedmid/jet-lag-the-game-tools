@@ -54,6 +54,7 @@ export default function MapView() {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
   const zoneGroupRef = useRef<L.LayerGroup | null>(null);
+  const impossibleCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const boardCircleRef = useRef<L.Circle | null>(null);
   const boardOutlineRef = useRef<L.Circle | null>(null);
   const boundaryGroupRef = useRef<L.LayerGroup | null>(null);
@@ -94,7 +95,9 @@ export default function MapView() {
       return new Uint8Array(AREA_GRID * AREA_GRID).fill(1);
     }
   }, [board.areaMask]);
-  const impossibleArea = useMemo(
+  // Raster impossible-area rings for complex rules only; simple radar/thermometer/coordinate
+  // rules are drawn analytically on a screen-resolution canvas below.
+  const baseImpossibleArea = useMemo(
     () =>
       buildImpossibleAreaRings({
         bounds: board.bounds,
@@ -103,9 +106,8 @@ export default function MapView() {
         boundary: config.boundary,
         possibleArea,
         areaGrid: AREA_GRID,
-        areaOps: board.areaOps,
       }),
-    [board.bounds, config.center.lat, config.center.lng, config.radiusKm, config.boundary, hasBoundary, possibleArea, board.areaOps],
+    [board.bounds, config.center.lat, config.center.lng, config.radiusKm, config.boundary, hasBoundary, possibleArea],
   );
   const remainingPct = board.total > 0 ? (board.remaining / board.total) * 100 : 0;
   const showHider = role === "hider" || phase === "ended";
@@ -124,6 +126,16 @@ export default function MapView() {
       minZoom: 2,
       maxZoom: 19,
     }).setView([config.center.lat, config.center.lng], 12);
+    map.createPane("impossiblePane");
+    const impossiblePane = map.getPane("impossiblePane")!;
+    impossiblePane.style.zIndex = "405";
+    impossiblePane.style.pointerEvents = "none";
+    const impossibleCanvas = L.DomUtil.create("canvas", "impossible-area-canvas", impossiblePane) as HTMLCanvasElement;
+    impossibleCanvas.style.position = "absolute";
+    impossibleCanvas.style.left = "0";
+    impossibleCanvas.style.top = "0";
+    impossibleCanvas.style.pointerEvents = "none";
+    impossibleCanvasRef.current = impossibleCanvas;
     map.createPane("zonePane");
     map.getPane("zonePane")!.style.zIndex = "410";
     map.createPane("adminPane");
@@ -163,6 +175,7 @@ export default function MapView() {
       map.remove();
       mapRef.current = null;
       zoneGroupRef.current = null;
+      impossibleCanvasRef.current = null;
       boardCircleRef.current = null;
       boardOutlineRef.current = null;
       boundaryGroupRef.current = null;
@@ -257,45 +270,226 @@ export default function MapView() {
     }
   }, [config.center.lat, config.center.lng, config.radiusKm, hasBoundary, showStationAreas]);
 
-  // Area + zone overlays as vector polygons, razor-sharp at every zoom level.
+  // Possible station zones as vector polygons, razor-sharp at every zoom level.
   useEffect(() => {
     const group = zoneGroupRef.current;
     if (!group) return;
     group.clearLayers();
+    if (!showStationAreas || !overlay.rings.length) return;
     const { south, west, north, east } = board.bounds;
-    const toLatLngs = (rings: Ring[], U: number) =>
+    const U = overlay.grid;
+    const toLatLngs = (rings: Ring[]) =>
       rings.map((ring) => ring.map(([x, y]) => [north - (y / U) * (north - south), west + (x / U) * (east - west)] as [number, number]));
+    L.polygon(toLatLngs(overlay.rings), {
+      pane: "zonePane",
+      interactive: false,
+      color: "#121826",
+      weight: 2.8,
+      opacity: 0.95,
+      fillColor: "#c8f05a",
+      fillOpacity: 0.66,
+      fillRule: "evenodd",
+    }).addTo(group);
+  }, [overlay.rings, overlay.grid, showStationAreas, board.bounds]);
 
-    // Grey out the board area ruled out by the answers. This is independent of station
-    // hiding-zone circles: impossible stations do not have their zones shaded/cut.
-    if (impossibleArea.rings.length) {
-      L.polygon(toLatLngs(impossibleArea.rings, impossibleArea.grid), {
-        pane: "zonePane",
-        interactive: false,
-        className: "zone-impossible",
-        color: "#4b5563",
-        weight: 1.5,
-        opacity: 0.7,
-        fillColor: "#6b7280",
-        fillOpacity: 0.36,
-        fillRule: "evenodd",
-      }).addTo(group);
-    }
+  // Exact impossible-area overlay: re-rendered at screen resolution on every pan/zoom.
+  // Radar circles, thermometer half-planes and coordinate bands are true vector shapes
+  // clipped to the board, so they never show pixel staircases at any zoom.
+  useEffect(() => {
+    const map = mapRef.current;
+    const canvas = impossibleCanvasRef.current;
+    if (!map || !canvas) return;
+    const maskCanvas = document.createElement("canvas");
+    const overlayCanvas = document.createElement("canvas");
+    let raf = 0;
 
-    // Possible station zones stay hidden for seekers until endgame; hiders see them.
-    if (showStationAreas && overlay.rings.length) {
-      L.polygon(toLatLngs(overlay.rings, overlay.grid), {
-        pane: "zonePane",
-        interactive: false,
-        color: "#121826",
-        weight: 2.8,
-        opacity: 0.95,
-        fillColor: "#c8f05a",
-        fillOpacity: 0.66,
-        fillRule: "evenodd",
-      }).addTo(group);
-    }
-  }, [overlay.rings, overlay.grid, impossibleArea, showStationAreas, board.bounds]);
+    const draw = () => {
+      raf = 0;
+      const size = map.getSize();
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const pw = Math.max(1, Math.round(size.x * dpr));
+      const ph = Math.max(1, Math.round(size.y * dpr));
+      for (const c of [canvas, maskCanvas, overlayCanvas]) {
+        if (c.width !== pw || c.height !== ph) {
+          c.width = pw;
+          c.height = ph;
+        }
+        c.style.width = `${size.x}px`;
+        c.style.height = `${size.y}px`;
+      }
+      L.DomUtil.setPosition(canvas, map.containerPointToLayerPoint([0, 0]));
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.clearRect(0, 0, pw, ph);
+
+      const ops = board.areaOps ?? [];
+      if (!ops.length && baseImpossibleArea.rings.length === 0) return;
+
+      const project = (lat: number, lng: number) => map.latLngToContainerPoint([lat, lng]);
+      const boardPath = new Path2D();
+      if (hasBoundary) {
+        const addRing = (pts: Array<{ lat: number; lng: number }>) => {
+          if (!pts.length) return;
+          const p0 = project(pts[0].lat, pts[0].lng);
+          boardPath.moveTo(p0.x, p0.y);
+          for (let i = 1; i < pts.length; i++) {
+            const p = project(pts[i].lat, pts[i].lng);
+            boardPath.lineTo(p.x, p.y);
+          }
+          boardPath.closePath();
+        };
+        for (const ring of config.boundary ?? []) {
+          addRing(ring.outer);
+          for (const hole of ring.holes) addRing(hole);
+        }
+      } else {
+        const c = project(config.center.lat, config.center.lng);
+        const radiusM = config.radiusKm * 1000;
+        const north = project(config.center.lat + radiusM / 111195, config.center.lng);
+        const east = project(config.center.lat, config.center.lng + radiusM / (111195 * Math.max(0.02, Math.cos((config.center.lat * Math.PI) / 180))));
+        boardPath.ellipse(c.x, c.y, Math.max(0.5, Math.abs(east.x - c.x)), Math.max(0.5, Math.abs(north.y - c.y)), 0, 0, Math.PI * 2);
+      }
+
+      const mctx = maskCanvas.getContext("2d");
+      const octx = overlayCanvas.getContext("2d");
+      if (!mctx || !octx) return;
+      mctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      octx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      mctx.globalCompositeOperation = "source-over";
+      mctx.clearRect(0, 0, size.x, size.y);
+      mctx.fillStyle = "#fff";
+      mctx.fill(boardPath, "evenodd");
+
+      if (baseImpossibleArea.rings.length) {
+        const U = baseImpossibleArea.grid;
+        const { south, west, north, east } = board.bounds;
+        const basePath = new Path2D();
+        for (const ring of baseImpossibleArea.rings) {
+          if (!ring.length) continue;
+          const first = project(north - (ring[0][1] / U) * (north - south), west + (ring[0][0] / U) * (east - west));
+          basePath.moveTo(first.x, first.y);
+          for (let i = 1; i < ring.length; i++) {
+            const p = project(north - (ring[i][1] / U) * (north - south), west + (ring[i][0] / U) * (east - west));
+            basePath.lineTo(p.x, p.y);
+          }
+          basePath.closePath();
+        }
+        mctx.globalCompositeOperation = "destination-out";
+        mctx.fillStyle = "#000";
+        mctx.fill(basePath, "evenodd");
+        mctx.globalCompositeOperation = "source-over";
+      }
+
+      const fullRect = () => {
+        const p = new Path2D();
+        p.rect(-10, -10, size.x + 20, size.y + 20);
+        return p;
+      };
+      const ellipseFor = (center: { lat: number; lng: number }, radiusM: number) => {
+        const c = project(center.lat, center.lng);
+        const north = project(center.lat + radiusM / 111195, center.lng);
+        const east = project(center.lat, center.lng + radiusM / (111195 * Math.max(0.02, Math.cos((center.lat * Math.PI) / 180))));
+        return { c, rx: Math.max(0.25, Math.abs(east.x - c.x)), ry: Math.max(0.25, Math.abs(north.y - c.y)) };
+      };
+
+      for (const op of ops) {
+        if (op.kind === "radar") {
+          const { c, rx, ry } = ellipseFor(op.center, op.radiusM);
+          const shape = new Path2D();
+          if (op.keepInside) {
+            shape.ellipse(c.x, c.y, rx, ry, 0, 0, Math.PI * 2);
+          } else {
+            shape.rect(-10, -10, size.x + 20, size.y + 20);
+            shape.ellipse(c.x, c.y, rx, ry, 0, 0, Math.PI * 2);
+          }
+          mctx.globalCompositeOperation = "destination-in";
+          mctx.fillStyle = "#fff";
+          mctx.fill(shape, op.keepInside ? "nonzero" : "evenodd");
+        } else if (op.kind === "thermometer") {
+          const a = project(op.from.lat, op.from.lng);
+          const b = project(op.to.lat, op.to.lng);
+          const dx = b.x - a.x;
+          const dy = b.y - a.y;
+          const len = Math.hypot(dx, dy);
+          if (len < 1e-6) {
+            if (!op.keepHotter) mctx.clearRect(0, 0, size.x, size.y);
+            continue;
+          }
+          const nx = dx / len;
+          const ny = dy / len;
+          const mx = (a.x + b.x) / 2;
+          const my = (a.y + b.y) / 2;
+          const B = (size.x + size.y) * 4;
+          const sign = op.keepHotter ? 1 : -1;
+          const px = -ny;
+          const py = nx;
+          const half = new Path2D();
+          half.moveTo(mx + px * B, my + py * B);
+          half.lineTo(mx - px * B, my - py * B);
+          half.lineTo(mx - px * B + nx * sign * B, my - py * B + ny * sign * B);
+          half.lineTo(mx + px * B + nx * sign * B, my + py * B + ny * sign * B);
+          half.closePath();
+          mctx.globalCompositeOperation = "destination-in";
+          mctx.fillStyle = "#fff";
+          mctx.fill(half);
+        } else {
+          const band = new Path2D();
+          if (op.axis === "lat") {
+            const yA = project(op.floor, 0).y;
+            const yB = project(op.floor + 1, 0).y;
+            band.rect(-10, Math.min(yA, yB), size.x + 20, Math.abs(yB - yA));
+          } else {
+            const xA = project(0, op.floor).x;
+            const xB = project(0, op.floor + 1).x;
+            band.rect(Math.min(xA, xB), -10, Math.abs(xB - xA), size.y + 20);
+          }
+          mctx.globalCompositeOperation = "destination-in";
+          mctx.fillStyle = "#fff";
+          if (op.same) {
+            mctx.fill(band);
+          } else {
+            const p = fullRect();
+            p.addPath(band);
+            mctx.fill(p, "evenodd");
+          }
+        }
+        mctx.globalCompositeOperation = "source-over";
+      }
+
+      octx.globalCompositeOperation = "source-over";
+      octx.clearRect(0, 0, size.x, size.y);
+      octx.fillStyle = "#6b7280";
+      octx.fill(boardPath, "evenodd");
+      octx.globalCompositeOperation = "destination-out";
+      octx.drawImage(maskCanvas, 0, 0, size.x, size.y);
+      octx.globalCompositeOperation = "source-over";
+
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.globalAlpha = 0.36;
+      ctx.drawImage(overlayCanvas, 0, 0);
+      ctx.globalAlpha = 1;
+    };
+
+    const schedule = () => {
+      if (!raf) raf = requestAnimationFrame(draw);
+    };
+    draw();
+    map.on("move zoom zoomend moveend viewreset resize", schedule);
+    return () => {
+      if (raf) cancelAnimationFrame(raf);
+      map.off("move zoom zoomend moveend viewreset resize", schedule);
+    };
+  }, [
+    board.areaOps,
+    baseImpossibleArea,
+    board.bounds,
+    config.center.lat,
+    config.center.lng,
+    config.radiusKm,
+    config.boundary,
+    hasBoundary,
+  ]);
 
   // Hider mode frames the hideout's hiding zone as the default view. The user can
   // still pan/zoom freely; we only refit when entering hider mode or changing hideout.
