@@ -31,6 +31,10 @@ describe("station classification", () => {
     expect(stationKind({ railway: "halt" })).toBe("rail");
     expect(stationKind({ station: "funicular", railway: "station" })).toBe("other");
     expect(stationKind({ amenity: "bus_station", bus: "yes" })).toBe("bus");
+    expect(stationKind({ highway: "bus_stop" })).toBe("bus");
+    expect(stationKind({ highway: "bus_stop", public_transport: "platform", bus: "yes" })).toBe("bus");
+    // A shared tram/bus stop still counts as a tram stop, not a bus stop.
+    expect(stationKind({ railway: "tram_stop", highway: "bus_stop", tram: "yes" })).toBe("tram");
     expect(stationKind({ amenity: "ferry_terminal", station: "ferry" })).toBe("ferry");
     expect(stationKind({ aerialway: "station", railway: "station" })).toBe("aerial");
   });
@@ -91,6 +95,17 @@ describe("station normalization and deduplication", () => {
     expect(stations.every((s) => s.kind === "tram")).toBe(true);
   });
 
+  it("keeps local bus stops and merges same-direction/duplicate stop elements", () => {
+    const elements: OverpassElement[] = [
+      el(1, 50.45, 30.52, { highway: "bus_stop", name: "Stop A" }),
+      el(2, 50.45005, 30.52005, { highway: "bus_stop", public_transport: "platform", bus: "yes", name: "Stop A" }), // duplicate mapping
+      el(3, 50.452, 30.52, { highway: "bus_stop", name: "Stop B" }), // separate stop ~222 m away
+    ];
+    const { stations } = normalizeStations(elements, { lat: 50.45, lng: 30.52 }, 5, false);
+    expect(stations.map((s) => s.name).sort()).toEqual(["Stop A", "Stop B"]);
+    expect(stations.every((s) => s.kind === "bus")).toBe(true);
+  });
+
   it("drops stations that are under construction or only proposed", () => {
     const elements: OverpassElement[] = [
       el(1, 50.45, 30.52, { railway: "construction", station: "subway", construction: "station", name: "Lvivska Brama" }),
@@ -106,10 +121,14 @@ describe("station normalization and deduplication", () => {
 describe("Overpass selectors", () => {
   const bounds = { south: 50.2, west: 30.2, north: 50.6, east: 30.9 };
 
-  it("loads tram stops for the board", () => {
-    expect(stationQuery(bounds)).toContain('nwr["railway"="tram_stop"]');
-    expect(stationQuery(bounds)).toContain('nwr["railway"~"^(station|halt)$"]');
-    expect(stationQuery(bounds)).toContain('nwr["station"~"^(subway|light_rail|tram|train|monorail|ferry)$"]');
+  it("loads tram stops and local bus stops for the board", () => {
+    const query = stationQuery(bounds);
+    expect(query).toContain('nwr["railway"="tram_stop"]');
+    expect(query).toContain('nwr["railway"~"^(station|halt)$"]');
+    expect(query).toContain('nwr["station"~"^(subway|light_rail|tram|train|monorail|ferry)$"]');
+    expect(query).toContain('nwr["highway"="bus_stop"]');
+    expect(query).toContain('nwr["public_transport"~"^(platform|stop_position)$"]["bus"="yes"]');
+    expect(query).toContain("out center 15000");
   });
 });
 

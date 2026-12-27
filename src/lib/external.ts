@@ -375,6 +375,8 @@ function stationSelector(bbox: string, opts: { tramStops?: boolean } = {}): stri
     `nwr["railway"~"^(station|halt)$"](${bbox});`,
     `nwr["station"~"^(subway|light_rail|tram|train|monorail|ferry)$"](${bbox});`,
     `nwr["amenity"~"^(bus_station|ferry_terminal)$"](${bbox});`,
+    `nwr["highway"="bus_stop"](${bbox});`,
+    `nwr["public_transport"~"^(platform|stop_position)$"]["bus"="yes"](${bbox});`,
     `nwr["public_transport"="station"](${bbox});`,
   ];
   if (opts.tramStops) parts.push(`nwr["railway"="tram_stop"](${bbox});`);
@@ -400,13 +402,14 @@ export function stationKind(tags: Record<string, string>): TransitKind {
   const station = (tags.station ?? "").toLowerCase();
   const railway = (tags.railway ?? "").toLowerCase();
   const amenity = (tags.amenity ?? "").toLowerCase();
+  const highway = (tags.highway ?? "").toLowerCase();
   const tram = (tags.tram ?? "").toLowerCase();
   const lightRail = (tags.light_rail ?? "").toLowerCase();
   if (station === "subway" || tags.subway === "yes" || railway === "subway") return "subway";
-  // Explicit tram / light-rail tags win over generic railway=station|halt.
+  // Explicit tram / light-rail tags win over generic railway=station|halt or a shared bus_stop tag.
   if (station === "light_rail" || station === "tram" || railway === "tram_stop" || lightRail === "yes") return "tram";
   if (station === "ferry" || amenity === "ferry_terminal") return "ferry";
-  if (station === "bus" || amenity === "bus_station" || tags.bus === "yes") return "bus";
+  if (station === "bus" || amenity === "bus_station" || highway === "bus_stop" || tags.bus === "yes") return "bus";
   if (tags.aerialway) return "aerial";
   // The Kyiv funicular and other funiculars are neither mainline trains nor trams.
   if (station === "funicular") return "other";
@@ -476,11 +479,37 @@ export function normalizeStations(
   }
   raw.sort((a, b) => a.priority - b.priority || Number(b.named) - Number(a.named));
   const merged: Array<TransitStation & { priority: number; named: boolean }> = [];
+  // Spatial buckets (same-kind, 120 m radius) keep dedupe fast with thousands of bus stops.
+  const stepLat = 110 / 111195;
+  const stepLng = stepLat / Math.max(0.2, Math.cos((center.lat * Math.PI) / 180));
+  const buckets = new Map<string, number[]>();
+  const bucketKey = (kind: TransitKind, cx: number, cy: number) => `${kind}:${cx}:${cy}`;
+  const putInBucket = (idx: number) => {
+    const m = merged[idx];
+    const key = bucketKey(m.kind, Math.floor(m.lat / stepLat), Math.floor(m.lng / stepLng));
+    const list = buckets.get(key);
+    if (list) list.push(idx);
+    else buckets.set(key, [idx]);
+  };
   for (const cand of raw) {
     // Only collapse duplicates of the same mode. A metro station, tram stop and
     // mainline halt at one interchange are distinct stations — merging across
     // kinds used to hide metro/tram stops behind nearby train platforms.
-    const dupIndex = merged.findIndex((m) => m.kind === cand.kind && haversineMeters(m, cand) < 120);
+    const cx = Math.floor(cand.lat / stepLat);
+    const cy = Math.floor(cand.lng / stepLng);
+    let dupIndex = -1;
+    outer: for (let dx = -2; dx <= 2; dx++) {
+      for (let dy = -2; dy <= 2; dy++) {
+        const list = buckets.get(bucketKey(cand.kind, cx + dx, cy + dy));
+        if (!list) continue;
+        for (const idx of list) {
+          if (haversineMeters(merged[idx], cand) < 120) {
+            dupIndex = idx;
+            break outer;
+          }
+        }
+      }
+    }
     if (dupIndex >= 0) {
       const existing = merged[dupIndex];
       if (!existing.named && cand.named) {
@@ -489,14 +518,15 @@ export function normalizeStations(
       continue;
     }
     merged.push(cand);
+    putInBucket(merged.length - 1);
   }
   let stations = merged
     .filter((s) => (inside ? inside(s) : haversineMeters(center, s) <= radiusKm * 1000 + 1))
     .map(({ priority: _p, named: _n, ...s }) => s)
     .sort((a, b) => haversineMeters(center, a) - haversineMeters(center, b) || a.name.localeCompare(b.name));
   let truncated = queryTruncated;
-  if (stations.length > 1200) {
-    stations = stations.slice(0, 1200);
+  if (stations.length > MAX_BOARD_STATIONS) {
+    stations = stations.slice(0, MAX_BOARD_STATIONS);
     truncated = true;
   }
   return { stations, truncated };
@@ -512,9 +542,12 @@ export function clearStationCache(): void {
   cityBoundaryCache.clear();
 }
 
+const STATION_QUERY_LIMIT = 15000;
+const MAX_BOARD_STATIONS = 3000;
+
 export function stationQuery(bounds: Bounds): string {
   const bb = bboxStr(bounds);
-  return `[out:json][timeout:40];(${stationSelector(bb, { tramStops: true })});out center 2500;`;
+  return `[out:json][timeout:60];(${stationSelector(bb, { tramStops: true })});out center ${STATION_QUERY_LIMIT};`;
 }
 
 /**
@@ -532,8 +565,8 @@ export async function fetchTransitStationsInBoundary(
   const existing = polygonStationCache.get(key);
   if (existing) return existing;
   const promise = (async () => {
-    const elements = await runOverpass(stationQuery(bounds), 45000, { nonEmpty: true });
-    return normalizeStations(elements, center, 0, elements.length >= 2500, (st) => pointInBoundary(rings, st));
+    const elements = await runOverpass(stationQuery(bounds), 60000, { nonEmpty: true });
+    return normalizeStations(elements, center, 0, elements.length >= STATION_QUERY_LIMIT, (st) => pointInBoundary(rings, st));
   })().catch((err) => {
     polygonStationCache.delete(key);
     throw err;
@@ -589,8 +622,8 @@ export async function fetchTransitStations(center: LatLng, radiusKm: number, bou
   const existing = stationCache.get(key);
   if (existing) return existing;
   const promise = (async () => {
-    const elements = await runOverpass(stationQuery(bounds), 42000, { nonEmpty: true });
-    return normalizeStations(elements, center, radiusKm, elements.length >= 2500);
+    const elements = await runOverpass(stationQuery(bounds), 60000, { nonEmpty: true });
+    return normalizeStations(elements, center, radiusKm, elements.length >= STATION_QUERY_LIMIT);
   })().catch((err) => {
     stationCache.delete(key);
     throw err;

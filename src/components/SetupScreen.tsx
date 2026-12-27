@@ -842,8 +842,8 @@ export default function SetupScreen() {
                 })}
               </div>
               <p className="transit-filter-note">
-                Trains = railway stations &amp; halts · Metro = subway stations · Trams = tram &amp; light-rail stops and stations · Buses = bus stations &amp; transit
-                centres (not every roadside stop) · Ferries = ferry terminals · Aerial &amp; other = cable cars, aerial tramways and other transit stations.
+                Trains = railway stations &amp; halts · Metro = subway stations · Trams = tram &amp; light-rail stops and stations · Buses = bus stations &amp; bus stops ·
+                Ferries = ferry terminals · Aerial &amp; other = cable cars, aerial tramways and other transit stations.
               </p>
             </div>
 

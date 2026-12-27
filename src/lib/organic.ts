@@ -213,15 +213,9 @@ export function buildOrganicGeometry(opts: OrganicOptions): OrganicGeometry {
   const circleRx = (radius / widthKm) * U - 0.75;
   const circleRy = (radius / heightKm) * U - 0.75;
 
+  const boardMask = new Uint8Array(U * U);
   const inside = new Uint8Array(U * U);
-  const zones: Array<{ x: number; y: number }> = [];
-  for (let i = 0; i < opts.stations.length; i++) {
-    if (!opts.alive[i]) continue;
-    const s = opts.stations[i];
-    zones.push({ x: toX(s.lng), y: toY(s.lat) });
-  }
   let insideBoard = 0;
-  let covered = 0;
   for (let py = 0; py < U; py++) {
     const y = py + 0.5;
     for (let px = 0; px < U; px++) {
@@ -229,20 +223,36 @@ export function buildOrganicGeometry(opts: OrganicOptions): OrganicGeometry {
       const inBoard = normBoundary
         ? pointInNumericBoundary(normBoundary, x, y)
         : ((x - circleCx) / circleRx) ** 2 + ((y - circleCy) / circleRy) ** 2 <= 1;
-      if (!inBoard) continue;
-      insideBoard++;
-      let hit = false;
-      for (const z of zones) {
-        const dx = (x - z.x) / rx;
-        const dy = (y - z.y) / ry;
-        if (dx * dx + dy * dy <= 1) {
-          hit = true;
-          break;
-        }
+      if (inBoard) {
+        boardMask[py * U + px] = 1;
+        insideBoard++;
       }
-      if (hit) {
-        inside[py * U + px] = 1;
-        covered++;
+    }
+  }
+  // Mark each zone's bounding box instead of testing every zone against every grid cell.
+  // This keeps geometry fast on bus-stop-heavy boards (thousands of stations).
+  let covered = 0;
+  for (let i = 0; i < opts.stations.length; i++) {
+    if (!opts.alive[i]) continue;
+    const s = opts.stations[i];
+    const zx = toX(s.lng);
+    const zy = toY(s.lat);
+    const x0 = Math.max(0, Math.floor(zx - rx));
+    const x1 = Math.min(U - 1, Math.ceil(zx + rx));
+    const y0 = Math.max(0, Math.floor(zy - ry));
+    const y1 = Math.min(U - 1, Math.ceil(zy + ry));
+    for (let py = y0; py <= y1; py++) {
+      const dy = (py + 0.5 - zy) / ry;
+      const dy2 = dy * dy;
+      if (dy2 > 1) continue;
+      for (let px = x0; px <= x1; px++) {
+        const idx = py * U + px;
+        if (inside[idx] || !boardMask[idx]) continue;
+        const dx = (px + 0.5 - zx) / rx;
+        if (dx * dx + dy2 <= 1) {
+          inside[idx] = 1;
+          covered++;
+        }
       }
     }
   }

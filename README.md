@@ -37,7 +37,7 @@ The app is fully client-side. Game state is saved in `localStorage`, so a refres
   - **Trains** — railway stations & halts
   - **Metro** — subway / underground stations
   - **Trams** — tram & light-rail stops and stations (`railway=tram_stop`, `station=tram`, `station=light_rail`, plus tram/light-rail tags on halts and stations)
-  - **Buses** — bus stations & transit centres (not every roadside bus stop)
+  - **Buses** — bus stations, transit centres & local bus stops (`amenity=bus_station`, `highway=bus_stop`, plus `public_transport=platform/stop_position` with `bus=yes`)
   - **Ferries** — ferry terminals
   - **Aerial & other** — aerial tramways, cable cars and other public-transport stations
 
@@ -121,7 +121,7 @@ Based on the Season 20 rules and the published Expert Mode expansion:
 
 - Base map: OpenStreetMap standard tiles.
 - City boundaries: Overpass API relation geometry (`rel(id); out geom;`), stitched client-side into polygons with holes, simplified and measured in `src/lib/boundary.ts`. Boundaries are cached per OSM relation ID.
-- Transit stations: Overpass API. The app loads all station types (including tram stops, `railway=tram_stop`) inside the circle, or inside + within 400 m of the boundary for city boards, then filters them locally by the selected transit types. Queries race across several public mirrors (`overpass.private.coffee`, `maps.vk.com`, `maps.mail.ru`, `overpass.kumi.systems`, `overpass-api.de`); each lookup is cached per board/mode.
+- Transit stations: Overpass API. The app loads all station types (including tram stops and local bus stops) inside the circle, or inside + within 400 m of the boundary for city boards, then filters them locally by the selected transit types. Queries race across several public mirrors (`overpass.private.coffee`, `maps.vk.com`, `maps.mail.ru`, `overpass.kumi.systems`, `overpass-api.de`); each lookup is cached per board/mode. Boards with very large stop counts (e.g. every bus stop in a metro area) are supported up to 3,000 merged stops; the zone geometry is computed from per-zone bounding boxes so thousands of bus stops stay responsive, and zone rings are drawn as vector polygons.
   - **Classification & interchanges:** each stop is classified by its explicit OSM tags (metro, tram/light-rail, train, bus, ferry, aerial/other; funiculars count as other). Stations under construction, disused, proposed or abandoned are skipped. Duplicate candidates are only merged within the **same mode** (within 120 m), so a metro station, tram stop and railway halt at one interchange all survive as separate stations (for example Vydubychi in Kyiv appears under Metro, as well as rail/tram where mapped), instead of one mode swallowing another. Unnamed duplicates of the same mode are collapsed.
   - **Admin data for tram stops:** the batched administrative query excludes tram stops because running `is_in` on hundreds of tram stops times out on public Overpass mirrors. Tram stops inherit the administrative hierarchy of the nearest station that has one (within 1.5 km), so admin questions still work on tram-heavy boards.
 - Geocoding/reverse geocoding: Photon (`photon.komoot.io`). Search results include OSM metadata so city/town/municipality/province/state relations can be offered as boundary boards while ordinary places drop a circle.

@@ -12,7 +12,7 @@ export const TRANSIT_FILTERS: TransitFilterMeta[] = [
   { key: "rail", label: "Trains", emoji: "🚆", blurb: "Railway stations & halts" },
   { key: "subway", label: "Metro", emoji: "🚇", blurb: "Subway & underground stations" },
   { key: "tram", label: "Trams", emoji: "🚊", blurb: "Tram & light-rail stops and stations" },
-  { key: "bus", label: "Buses", emoji: "🚌", blurb: "Bus stations & transit centres" },
+  { key: "bus", label: "Buses", emoji: "🚌", blurb: "Bus stations & bus stops" },
   { key: "ferry", label: "Ferries", emoji: "⛴️", blurb: "Ferry terminals" },
   { key: "other", label: "Aerial & other", emoji: "🚠", blurb: "Aerial tramways & other stations" },
 ];
