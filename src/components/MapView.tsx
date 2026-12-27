@@ -214,17 +214,23 @@ export default function MapView() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const boardSouth = board.bounds.south;
+  const boardWest = board.bounds.west;
+  const boardNorth = board.bounds.north;
+  const boardEast = board.bounds.east;
   const fitBoard = useCallback(() => {
     const map = mapRef.current;
     if (!map) return;
+    // Keyed by the bounds numbers (not the board object): lobby sync replaces the board
+    // object on every remote update, which must not re-trigger the whole-board zoom.
     map.fitBounds(
       [
-        [board.bounds.south, board.bounds.west],
-        [board.bounds.north, board.bounds.east],
+        [boardSouth, boardWest],
+        [boardNorth, boardEast],
       ],
       { padding: [44, 44], animate: true },
     );
-  }, [board.bounds]);
+  }, [boardSouth, boardWest, boardNorth, boardEast]);
 
   useEffect(() => {
     fitBoard();
