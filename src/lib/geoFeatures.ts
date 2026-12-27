@@ -1,5 +1,6 @@
 import type { Bounds, LatLng } from "../types";
-import { boundaryAreaKm2, boundaryFromRelation, padBounds, pointInBoundary, type BoundaryMember, type BoundaryRing } from "./boundary";
+import { boundaryAreaKm2, boundaryFromRelation, padBounds, pointInBoundary, simplifyRing, type BoundaryMember, type BoundaryRing } from "./boundary";
+import * as polygonClippingModule from "polygon-clipping";
 import { fetchWithTimeout, runOverpass, type OverpassElement } from "./external";
 import { boundsKey } from "./geo";
 import { persistentClear, persistentGet, persistentSet, persistentSetMany } from "./persistentCache";
@@ -250,7 +251,7 @@ export function nearestWaterBody(features: WaterBodyFeature[], p: LatLng): { ind
 }
 
 // ---------------------------------------------------------------------------
-// Landmasses (OSM islands/islets; absent = mainland)
+// Landmasses (areas of land in one piece, not broken by waterways)
 // ---------------------------------------------------------------------------
 export interface LandmassFeature {
   id: string;
@@ -259,42 +260,204 @@ export interface LandmassFeature {
   areaKm2: number;
 }
 
+type PCRing = Array<[number, number]>;
+type PCPolygon = PCRing[];
+type PCMultiPolygon = PCPolygon[];
+type PolygonClippingApi = {
+  union: (geom: PCPolygon | PCMultiPolygon, ...geoms: Array<PCPolygon | PCMultiPolygon>) => PCMultiPolygon;
+  difference: (geom: PCPolygon | PCMultiPolygon, ...geoms: Array<PCPolygon | PCMultiPolygon>) => PCMultiPolygon;
+};
+const pcModule = polygonClippingModule as unknown as { default?: PolygonClippingApi } & Partial<PolygonClippingApi>;
+const pc: PolygonClippingApi = (pcModule.default ?? (pcModule as PolygonClippingApi));
+
 const landmassCache = new Map<string, Promise<LandmassFeature[]>>();
+
+function closePCRing(ring: LatLng[]): PCRing {
+  const out: PCRing = ring.map((p) => [p.lng, p.lat]);
+  if (out.length) {
+    const first = out[0];
+    const last = out[out.length - 1];
+    if (first[0] !== last[0] || first[1] !== last[1]) out.push([first[0], first[1]]);
+  }
+  return out;
+}
+
+function boundaryRingsToPolys(rings: BoundaryRing[]): PCPolygon[] {
+  return rings.map((r) => [closePCRing(r.outer), ...r.holes.map(closePCRing)]);
+}
+
+function elementBoundaryRings(el: OverpassElement, center: LatLng): BoundaryRing[] {
+  const rec = el as unknown as { geometry?: unknown; members?: BoundaryMember[] };
+  if (el.type === "relation" && Array.isArray(rec.members)) {
+    return boundaryFromRelation(rec.members, center)?.rings ?? [];
+  }
+  if (el.type === "way") {
+    const pts = coordsFromGeometry(rec.geometry);
+    if (pts.length < 4) return [];
+    const first = pts[0];
+    const last = pts[pts.length - 1];
+    if (Math.abs(first.lat - last.lat) > 1e-9 || Math.abs(first.lng - last.lng) > 1e-9) return [];
+    const ring = simplifyRing(pts.slice(0, -1));
+    return ring.length >= 3 ? [{ outer: ring, holes: [] }] : [];
+  }
+  return [];
+}
+
+/** Turn an open river/canal line into a thin polygon barrier (15 m half-width). */
+function lineBarrierPolygons(line: LatLng[], halfWidthM = 15): PCPolygon[] {
+  if (line.length < 2) return [];
+  const out: PCPolygon[] = [];
+  const cos = Math.max(0.05, Math.abs(Math.cos((line[0].lat * Math.PI) / 180)));
+  const h = halfWidthM / 111195;
+  const rect = (a: LatLng, b: LatLng) => {
+    const dx = (b.lng - a.lng) * cos;
+    const dy = b.lat - a.lat;
+    const len = Math.hypot(dx, dy);
+    if (len < 1e-12) return;
+    const offLng = (-dy / len) * (h / cos);
+    const offLat = (dx / len) * h;
+    const ring: PCRing = [
+      [a.lng - offLng, a.lat - offLat],
+      [a.lng + offLng, a.lat + offLat],
+      [b.lng + offLng, b.lat + offLat],
+      [b.lng - offLng, b.lat - offLat],
+      [a.lng - offLng, a.lat - offLat],
+    ];
+    out.push([ring]);
+  };
+  for (let i = 0; i < line.length - 1; i++) rect(line[i], line[i + 1]);
+  // Small squares at the vertices seal joints where a line bends.
+  const hLng = h / cos;
+  for (const p of line) {
+    out.push([
+      [
+        [p.lng - hLng, p.lat - h],
+        [p.lng + hLng, p.lat - h],
+        [p.lng + hLng, p.lat + h],
+        [p.lng - hLng, p.lat + h],
+        [p.lng - hLng, p.lat - h],
+      ],
+    ]);
+  }
+  return out;
+}
+
+function openPCRing(ring: PCRing): LatLng[] {
+  const pts = ring.slice(0, -1).map(([lng, lat]) => ({ lat, lng }));
+  return pts.length >= 3 ? pts : ring.map(([lng, lat]) => ({ lat, lng }));
+}
 
 export async function fetchLandmasses(bounds: Bounds): Promise<LandmassFeature[]> {
   const key = boundsKey(bounds);
   const existing = landmassCache.get(key);
   if (existing) return existing;
-  const saved = persistentGet<LandmassFeature[]>("landmasses", key);
-  if (Array.isArray(saved)) {
+  const saved = persistentGet<LandmassFeature[]>("landmasses-v2", key);
+  if (Array.isArray(saved) && saved.length) {
     const hit = Promise.resolve(saved);
     landmassCache.set(key, hit);
     return hit;
   }
   const promise = (async () => {
-    const bb = bboxStr(padBounds(bounds, 0.15));
-    const query = `[out:json][timeout:40];(nwr["place"~"^(island|islet|continent)$"](${bb}););out geom;`;
-    const elements = await runOverpass(query, 40_000, { nonEmpty: true });
+    const queryBounds = padBounds(bounds, 0.15);
+    const bb = bboxStr(queryBounds);
+    const query = `[out:json][timeout:60];(
+      nwr["natural"="water"](${bb});
+      nwr["landuse"="reservoir"](${bb});
+      nwr["waterway"="riverbank"](${bb});
+      way["waterway"~"^(river|canal)$"](${bb});
+      nwr["place"~"^(island|islet)$"](${bb});
+    );out geom;`;
+    const elements = await runOverpass(query, 60_000, { nonEmpty: true });
     const center: LatLng = { lat: (bounds.south + bounds.north) / 2, lng: (bounds.west + bounds.east) / 2 };
-    const out: LandmassFeature[] = [];
+
+    const waterPolys: PCPolygon[] = [];
+    const islandFeatures: Array<{ id: string; name: string; rings: BoundaryRing[]; areaKm2: number }> = [];
+
     for (const el of elements) {
       const tags = el.tags ?? {};
-      const name = tags.name || tags["name:en"] || "Unnamed island";
-      const rec = el as unknown as { geometry?: unknown; members?: BoundaryMember[] };
-      let rings: BoundaryRing[] = [];
-      if (el.type === "relation" && Array.isArray(rec.members)) {
-        rings = boundaryFromRelation(rec.members, center)?.rings ?? [];
-      } else if (el.type === "way") {
+      const waterway = (tags.waterway ?? "").toLowerCase();
+      const natural = (tags.natural ?? "").toLowerCase();
+      const landuse = (tags.landuse ?? "").toLowerCase();
+      const place = (tags.place ?? "").toLowerCase();
+      const water = (tags.water ?? "").toLowerCase();
+
+      if (place === "island" || place === "islet") {
+        const rings = elementBoundaryRings(el, center);
+        if (!rings.length) continue;
+        const areaKm2 = boundaryAreaKm2(rings);
+        if (areaKm2 > 0) {
+          islandFeatures.push({
+            id: `${el.type}/${el.id}`,
+            name: tags.name || tags["name:en"] || (place === "islet" ? "Islet" : "Island"),
+            rings,
+            areaKm2,
+          });
+          waterPolys.push(...boundaryRingsToPolys(rings)); // carve islands out of surrounding land
+        }
+        continue;
+      }
+
+      // River/canal centerlines that aren't mapped as water areas still break land.
+      if ((waterway === "river" || waterway === "canal") && el.type === "way") {
+        const rec = el as unknown as { geometry?: unknown };
         const pts = coordsFromGeometry(rec.geometry);
-        if (pts.length >= 3) {
-          const closed = pts[0].lat === pts[pts.length - 1].lat && pts[0].lng === pts[pts.length - 1].lng;
-          rings = [{ outer: closed ? pts.slice(0, -1) : pts, holes: [] }];
+        const closed = pts.length >= 4 && Math.abs(pts[0].lat - pts[pts.length - 1].lat) < 1e-9 && Math.abs(pts[0].lng - pts[pts.length - 1].lng) < 1e-9;
+        if (!closed) {
+          if (pts.length >= 2) waterPolys.push(...lineBarrierPolygons(pts));
+          continue;
         }
       }
-      if (rings.length) out.push({ id: `${el.type}/${el.id}`, name, rings, areaKm2: boundaryAreaKm2(rings) });
+
+      if (natural === "water" || landuse === "reservoir" || waterway === "riverbank") {
+        // Tiny decorative ponds/pools don't split a landmass and only add costly holes.
+        if (["pond", "pool", "fountain", "reflecting_pool", "wading_basin", "wastewater"].includes(water)) continue;
+        const rings = elementBoundaryRings(el, center);
+        if (!rings.length) continue;
+        const areaKm2 = boundaryAreaKm2(rings);
+        if (areaKm2 < 0.0005) continue;
+        waterPolys.push(...boundaryRingsToPolys(rings));
+      }
     }
-    out.sort((a, b) => a.areaKm2 - b.areaKm2);
-    persistentSet("landmasses", key, out, 6);
+
+    const rectRing: PCRing = [
+      [queryBounds.west, queryBounds.south],
+      [queryBounds.east, queryBounds.south],
+      [queryBounds.east, queryBounds.north],
+      [queryBounds.west, queryBounds.north],
+      [queryBounds.west, queryBounds.south],
+    ];
+    let land: PCMultiPolygon = [[rectRing]];
+    if (waterPolys.length) {
+      try {
+        const clipUnion = pc.union(waterPolys as unknown as PCMultiPolygon);
+        land = pc.difference([[rectRing]] as PCMultiPolygon, clipUnion);
+      } catch {
+        // If polygon clipping fails on malformed OSM geometry, fall back to island features only.
+        land = [[rectRing]];
+      }
+    }
+
+    const raw: Array<{ name: string; rings: BoundaryRing[]; areaKm2: number }> = [];
+    for (const poly of land) {
+      if (!poly.length) continue;
+      const outer = openPCRing(poly[0]);
+      const holes = poly.slice(1).map(openPCRing);
+      if (outer.length < 3) continue;
+      const rings: BoundaryRing[] = [{ outer, holes }];
+      const areaKm2 = boundaryAreaKm2(rings);
+      if (areaKm2 >= 0.0001) raw.push({ name: "Landmass", rings, areaKm2 });
+    }
+    for (const isl of islandFeatures) {
+      if (isl.areaKm2 >= 0.0001) raw.push({ name: isl.name, rings: isl.rings, areaKm2: isl.areaKm2 });
+    }
+    raw.sort((a, b) => b.areaKm2 - a.areaKm2);
+    const out: LandmassFeature[] = raw.map((f, i) => ({
+      id: `lm-${i}`,
+      name: f.name === "Landmass" ? `Landmass ${i + 1}` : f.name,
+      rings: f.rings,
+      areaKm2: f.areaKm2,
+    }));
+    persistentSet("landmasses-v2", key, out, 3);
     return out;
   })().catch((err) => {
     landmassCache.delete(key);
@@ -366,5 +529,6 @@ export function clearGeoFeatureCaches(): void {
   persistentClear("transitLines");
   persistentClear("waterBodies");
   persistentClear("landmasses");
+  persistentClear("landmasses-v2");
   persistentClear("elevation");
 }

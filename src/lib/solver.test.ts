@@ -572,8 +572,8 @@ describe("auto-chopped map questions", () => {
     // Seekers are on the mainland; a No keeps the other landmass (Island X) and eliminates the mainland.
     expect(res.keep(seeker.lat, seeker.lng, 0)).toBe(false);
     expect(res.keep(hider.lat, hider.lng, 1)).toBe(true);
-    // Area rule: the island polygons kept inside (mainland = outside all islands).
-    expect(res.areaOps?.[0]).toMatchObject({ kind: "polygons", keepInside: true });
+    // Seekers are on the mainland component; a No keeps the other landmass (Island X) and rules out the mainland.
+    expect(res.areaOps?.[0]).toMatchObject({ kind: "polygons", keepInside: false });
     if (res.areaOps?.[0].kind === "polygons") expect(res.areaOps[0].polygons.length).toBe(1);
   });
 

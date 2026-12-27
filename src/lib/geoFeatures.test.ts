@@ -122,7 +122,7 @@ describe("named bodies of water", () => {
 });
 
 describe("landmass features", () => {
-  it("maps points inside an OSM island to that island and other points to the mainland", async () => {
+  it("maps points inside an OSM island to that island and other points to the surrounding landmass", async () => {
     stubElements([
       {
         type: "relation",
@@ -133,9 +133,32 @@ describe("landmass features", () => {
       { type: "way", id: 6, tags: { place: "islet", name: "Islet Y" }, geometry: ring(50.46, 30.54, 50.461, 30.541) },
     ]);
     const features = await fetchLandmasses(BOUNDS);
-    expect(features.map((f) => f.name).sort()).toEqual(["Island X", "Islet Y"]);
-    expect(landmassAt(features, { lat: 50.45, lng: 30.512 })?.name).toBe("Island X");
-    expect(landmassAt(features, { lat: 50.445, lng: 30.505 })).toBeNull();
+    expect(features.map((f) => f.name)).toContain("Island X");
+    expect(features.map((f) => f.name)).toContain("Islet Y");
+    const island = landmassAt(features, { lat: 50.45, lng: 30.512 });
+    const mainland = landmassAt(features, { lat: 50.445, lng: 30.505 });
+    expect(island?.name).toBe("Island X");
+    expect(mainland).not.toBeNull();
+    expect(mainland?.id).not.toBe(island?.id);
+  });
+
+  it("splits land into separate landmasses along a river waterway", async () => {
+    stubElements([
+      {
+        type: "way",
+        id: 41,
+        tags: { natural: "water", water: "river" },
+        geometry: ring(50.40, 30.522, 50.50, 30.532), // a river crossing the board north-south
+      },
+    ]);
+    const features = await fetchLandmasses(BOUNDS);
+    const west = landmassAt(features, { lat: 50.455, lng: 30.51 });
+    const east = landmassAt(features, { lat: 50.455, lng: 30.55 });
+    const west2 = landmassAt(features, { lat: 50.465, lng: 30.505 });
+    expect(west).not.toBeNull();
+    expect(east).not.toBeNull();
+    expect(west!.id).not.toBe(east!.id); // opposite banks of the river are different landmasses
+    expect(west2!.id).toBe(west!.id); // same bank stays connected
   });
 
   it("measures point-to-path distance", () => {

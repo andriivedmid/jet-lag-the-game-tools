@@ -482,24 +482,23 @@ export async function computeAnswer(
     const seekerId = seekerLm?.id ?? "mainland";
     const same = (hiderLm?.id ?? "mainland") === seekerId;
     const keep = (lat: number, lng: number) => ((landmassAt(landmasses, { lat, lng })?.id ?? "mainland") === seekerId) === same;
-    const hiderName = hiderLm?.name ?? "the mainland";
-    const seekerName = seekerLm?.name ?? "the mainland";
-    // Islands are the mapped landmass polygons; every point outside them is the mainland.
+    // Landmasses are the connected pieces of land around the board after waterways are
+    // removed (a river like the Dnipro splits Kyiv's left and right banks into separate
+    // landmasses; islands inside the water become their own landmasses too).
     let areaOps: AreaOp[] | undefined;
     if (landmasses.length) {
       if (seekerLm) {
-        // Seeker on an island: matching region = that island; non-matching = outside it.
         areaOps = [{ kind: "polygons", polygons: boundaryToPolygons(seekerLm.rings), keepInside: same }];
       } else {
-        // Seeker on the mainland: mainland = outside all islands; any island = inside any island.
-        const islands = landmasses.flatMap((lm) => boundaryToPolygons(lm.rings));
-        if (islands.length) areaOps = [{ kind: "polygons", polygons: islands, keepInside: !same }];
+        // Fallback when no land component covers the seekers' spot: keep mapped land inside/outside.
+        const all = landmasses.flatMap((lm) => boundaryToPolygons(lm.rings));
+        if (all.length) areaOps = [{ kind: "polygons", polygons: all, keepInside: !same }];
       }
     }
     return {
       answer: same ? "yes" : "no",
       label: same ? "Yes" : "No",
-      detail: same ? `Both on ${hiderName}.` : `Hider: ${hiderName} · Seekers: ${seekerName}.`,
+      detail: same ? "Both are on the same landmass (not separated by a waterway)." : "Hider and seekers are on different landmasses, separated by a waterway.",
       negative: !same,
       keep,
       areaOps,
