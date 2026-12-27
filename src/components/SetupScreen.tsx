@@ -1151,106 +1151,108 @@ export default function SetupScreen() {
             </div>
           </section>
 
-          <section className="setup-section">
-            <div className="section-head">
-              <span className="step-num">04</span>
-              <div>
-                <h2>Place the players</h2>
-                <p>
-                  Seekers start anywhere inside the {cityMode ? "city boundary" : "circle"}. The hider&apos;s hideout is a transit station — hand the device over for this
-                  bit.
-                </p>
+          {playMode === "sandbox" && (
+            <section className="setup-section">
+              <div className="section-head">
+                <span className="step-num">04</span>
+                <div>
+                  <h2>Place the players</h2>
+                  <p>
+                    Seekers start anywhere inside the {cityMode ? "city boundary" : "circle"}. The hider&apos;s hideout is a transit station — hand the device over for this
+                    bit.
+                  </p>
+                </div>
               </div>
-            </div>
 
-            <div className="people-grid">
-              <div className="person-card seeker">
-                <div className="person-head">
-                  <span className="person-icon">
-                    <Crosshair size={17} />
+              <div className="people-grid">
+                <div className="person-card seeker">
+                  <div className="person-head">
+                    <span className="person-icon">
+                      <Crosshair size={17} />
+                    </span>
+                    <div>
+                      <label htmlFor="seeker-name">Seekers start</label>
+                      <input id="seeker-name" value={cfg.seekerName} onChange={(e) => update({ seekerName: e.target.value })} maxLength={24} />
+                    </div>
+                  </div>
+                  <div className="person-coords">{formatCoord(cfg.seekerStart)}</div>
+                  {!seekerInside && <div className="inline-warn">Outside the {cityMode ? "city boundary" : "circular board"}</div>}
+                  <div className="person-actions">
+                    <button type="button" className={`mini-btn ${pickTarget === "seeker" ? "active" : ""}`} onClick={() => setPickTarget(pickTarget === "seeker" ? null : "seeker")}>
+                      <Target size={13} /> {cityMode ? "Pick inside boundary" : "Pick inside circle"}
+                    </button>
+                    <button type="button" className="mini-btn" onClick={() => useMyLocation("seeker")} disabled={locating !== null}>
+                      {locating === "seeker" ? <LoaderCircle size={13} className="spin" /> : <Navigation size={13} />} My location
+                    </button>
+                  </div>
+                </div>
+
+                <div className="person-card hider">
+                  <div className="person-head">
+                    <span className="person-icon">🫣</span>
+                    <div>
+                      <label htmlFor="hider-name">Hider hideout · station</label>
+                      <input id="hider-name" value={cfg.hiderName} onChange={(e) => update({ hiderName: e.target.value })} maxLength={24} />
+                    </div>
+                  </div>
+                  <div className="hider-station-line">
+                    {stationsStatus === "loading" ? (
+                      <>
+                        <LoaderCircle size={13} className="spin" /> {cityLoading ? "Loading city boundary…" : "Finding stations…"}
+                      </>
+                    ) : hiderStation && stationsReady ? (
+                      <>
+                        <span>{stationEmoji(hiderStation.kind)}</span>
+                        <strong>{hiderStation.name}</strong>
+                      </>
+                    ) : (
+                      "No station selected"
+                    )}
+                  </div>
+                  <div className="person-coords">{formatCoord(hiderAligned ? cfg.hiderStart : hiderStation ?? cfg.hiderStart)}</div>
+                  <div className="person-actions">
+                    <button
+                      type="button"
+                      className={`mini-btn ${pickTarget === "hider" ? "active" : ""}`}
+                      onClick={() => setPickTarget(pickTarget === "hider" ? null : "hider")}
+                      disabled={!stationsReady}
+                    >
+                      <Target size={13} /> Pick station
+                    </button>
+                    <button type="button" className="mini-btn" onClick={() => useMyLocation("hider")} disabled={locating !== null || !stationsReady}>
+                      {locating === "hider" ? <LoaderCircle size={13} className="spin" /> : <Navigation size={13} />} My location
+                    </button>
+                    <button type="button" className="mini-btn icon-only" title="Random station" onClick={randomStationHideout} disabled={!stationsReady}>
+                      <Dices size={14} />
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {playMode === "sandbox" ? (
+                <label className="answer-mode">
+                  <input type="checkbox" checked={autoAnswer} onChange={(e) => setAutoAnswer(e.target.checked)} />
+                  <span className="switch-ui" aria-hidden="true" />
+                  <span>
+                    <strong>Instant answers</strong>
+                    <em>Best for solo play: questions auto-answer from the hider&apos;s station, cut the playable area and deal cards straight away. Turn off for pass-and-play with Veto / Randomize.</em>
                   </span>
-                  <div>
-                    <label htmlFor="seeker-name">Seekers start</label>
-                    <input id="seeker-name" value={cfg.seekerName} onChange={(e) => update({ seekerName: e.target.value })} maxLength={24} />
-                  </div>
+                </label>
+              ) : (
+                <div className="answer-mode locked">
+                  <span className="switch-ui" aria-hidden="true" />
+                  <span>
+                    <strong>Instant answers: {playMode === "try" ? "always on" : "off"}</strong>
+                    <em>
+                      {playMode === "try"
+                        ? "Try mode answers automatically on the seeker's device from the hider's synced spot and adds the answer-time penalty to the clock; the hider still picks cards on their own device."
+                        : "In Play mode the seekers ask and wait; the hider gets the question on their own device, confirms the suggested answer, then draws cards."}
+                    </em>
+                  </span>
                 </div>
-                <div className="person-coords">{formatCoord(cfg.seekerStart)}</div>
-                {!seekerInside && <div className="inline-warn">Outside the {cityMode ? "city boundary" : "circular board"}</div>}
-                <div className="person-actions">
-                  <button type="button" className={`mini-btn ${pickTarget === "seeker" ? "active" : ""}`} onClick={() => setPickTarget(pickTarget === "seeker" ? null : "seeker")}>
-                    <Target size={13} /> {cityMode ? "Pick inside boundary" : "Pick inside circle"}
-                  </button>
-                  <button type="button" className="mini-btn" onClick={() => useMyLocation("seeker")} disabled={locating !== null}>
-                    {locating === "seeker" ? <LoaderCircle size={13} className="spin" /> : <Navigation size={13} />} My location
-                  </button>
-                </div>
-              </div>
-
-              <div className="person-card hider">
-                <div className="person-head">
-                  <span className="person-icon">🫣</span>
-                  <div>
-                    <label htmlFor="hider-name">Hider hideout · station</label>
-                    <input id="hider-name" value={cfg.hiderName} onChange={(e) => update({ hiderName: e.target.value })} maxLength={24} />
-                  </div>
-                </div>
-                <div className="hider-station-line">
-                  {stationsStatus === "loading" ? (
-                    <>
-                      <LoaderCircle size={13} className="spin" /> {cityLoading ? "Loading city boundary…" : "Finding stations…"}
-                    </>
-                  ) : hiderStation && stationsReady ? (
-                    <>
-                      <span>{stationEmoji(hiderStation.kind)}</span>
-                      <strong>{hiderStation.name}</strong>
-                    </>
-                  ) : (
-                    "No station selected"
-                  )}
-                </div>
-                <div className="person-coords">{formatCoord(hiderAligned ? cfg.hiderStart : hiderStation ?? cfg.hiderStart)}</div>
-                <div className="person-actions">
-                  <button
-                    type="button"
-                    className={`mini-btn ${pickTarget === "hider" ? "active" : ""}`}
-                    onClick={() => setPickTarget(pickTarget === "hider" ? null : "hider")}
-                    disabled={!stationsReady}
-                  >
-                    <Target size={13} /> Pick station
-                  </button>
-                  <button type="button" className="mini-btn" onClick={() => useMyLocation("hider")} disabled={locating !== null || !stationsReady}>
-                    {locating === "hider" ? <LoaderCircle size={13} className="spin" /> : <Navigation size={13} />} My location
-                  </button>
-                  <button type="button" className="mini-btn icon-only" title="Random station" onClick={randomStationHideout} disabled={!stationsReady}>
-                    <Dices size={14} />
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            {playMode === "sandbox" ? (
-              <label className="answer-mode">
-                <input type="checkbox" checked={autoAnswer} onChange={(e) => setAutoAnswer(e.target.checked)} />
-                <span className="switch-ui" aria-hidden="true" />
-                <span>
-                  <strong>Instant answers</strong>
-                  <em>Best for solo play: questions auto-answer from the hider&apos;s station, cut the playable area and deal cards straight away. Turn off for pass-and-play with Veto / Randomize.</em>
-                </span>
-              </label>
-            ) : (
-              <div className="answer-mode locked">
-                <span className="switch-ui" aria-hidden="true" />
-                <span>
-                  <strong>Instant answers: {playMode === "try" ? "always on" : "off"}</strong>
-                  <em>
-                    {playMode === "try"
-                      ? "Try mode answers automatically on the seeker's device from the hider's synced spot and adds the answer-time penalty to the clock; the hider still picks cards on their own device."
-                      : "In Play mode the seekers ask and wait; the hider gets the question on their own device, confirms the suggested answer, then draws cards."}
-                  </em>
-                </span>
-              </div>
-            )}
-          </section>
+              )}
+            </section>
+          )}
 
           <div className="start-cta">
             <button type="button" className="btn primary big" onClick={startGame} disabled={!canStart}>
