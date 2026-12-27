@@ -37,7 +37,6 @@ import {
   landmassAt,
   nearestTransitLine,
   nearestWaterBody,
-  transitLineStopsAt,
 } from "./geoFeatures";
 import { formatDistanceMeters, haversineMeters, voronoiCellPolygon } from "./geo";
 import { extractContours } from "./organic";
@@ -53,6 +52,8 @@ export interface SolverContext {
 
 export function pendingUsesManualInput(p: Pick<PendingQuestion, "kind" | "params">): boolean {
   if (p.kind === "photo" || p.kind === "field-match" || p.kind === "field-measure") return true;
+  // Legacy saved pending questions from before transit-line became a field check.
+  if (p.kind === "transit-line") return true;
   if (p.kind === "tentacle" && !p.params.poiKey) return true;
   return false;
 }
@@ -62,14 +63,20 @@ export interface ManualOption {
   label: string;
 }
 
-export function manualAnswerOptions(p: Pick<PendingQuestion, "kind" | "params">): ManualOption[] {
+export function manualAnswerOptions(p: Pick<PendingQuestion, "kind" | "params" | "label">): ManualOption[] {
   if (p.kind === "photo") {
     return [
       { value: "photo", label: "Photo sent" },
       { value: "cannot", label: "Can't answer" },
     ];
   }
-  if (p.kind === "field-match") {
+  if (p.kind === "field-match" || p.kind === "transit-line") {
+    if (p.kind === "transit-line" || p.label === "Transit line") {
+      return [
+        { value: "yes", label: "Yes, it stops there" },
+        { value: "no", label: "No, it doesn't stop there" },
+      ];
+    }
     return [
       { value: "yes", label: "Yes, same" },
       { value: "no", label: "No, different" },
@@ -273,12 +280,15 @@ export async function computeAnswer(
         keep: keepAll,
       };
     }
-    if (pending.kind === "field-match") {
+    if (pending.kind === "field-match" || pending.kind === "transit-line") {
       const yes = override === "yes";
+      const isTransitLine = pending.kind === "transit-line" || pending.label === "Transit line";
       return {
         answer: yes ? "yes" : "no",
-        label: yes ? "Yes · same" : "No · different",
-        detail: "Field question — verified by the hider on the ground. The board was not chopped automatically.",
+        label: isTransitLine ? (yes ? "Yes · stops there" : "No · doesn't stop there") : yes ? "Yes · same" : "No · different",
+        detail: isTransitLine
+          ? "Field question — the hider checked on the ground whether the seekers' nearest transit line stops at their station. The board was not chopped automatically."
+          : "Field question — verified by the hider on the ground. The board was not chopped automatically.",
         negative: !yes,
         keep: keepAll,
       };
@@ -452,35 +462,6 @@ export async function computeAnswer(
       detail: `Station name length: seekers' nearest ${seekerStation.name} is ${targetLen} characters; hider's ${hiderStation.name} is ${hiderStation.name.length}.`,
       negative: !same,
       keep,
-    };
-  }
-
-  // ----- Transit line -------------------------------------------------------
-  if (pending.kind === "transit-line") {
-    const lines = await fetchTransitLines(bounds);
-    if (!lines.length) return nullArea("No transit line data was found near this board.");
-    const near = nearestTransitLine(lines, at);
-    if (near.index < 0) return nullArea("No transit line data was found near this board.");
-    const line = lines[near.index];
-    const stops = transitLineStopsAt(line, hider);
-    const keep = (lat: number, lng: number) => transitLineStopsAt(line, { lat, lng }) === stops;
-    // transitLineStopsAt measures to stop points when the route has them, else to its paths.
-    const usesPoints = line.points.length > 0;
-    return {
-      answer: stops ? "yes" : "no",
-      label: stops ? "Yes" : "No",
-      detail: `Nearest transit line to the seekers: ${line.name}. It ${stops ? "stops" : "does not stop"} at the hider's station.`,
-      negative: !stops,
-      keep,
-      areaOps: [
-        {
-          kind: "buffer",
-          paths: usesPoints ? [] : line.paths,
-          points: usesPoints ? line.points : [],
-          radiusM: 220,
-          keepInside: stops,
-        },
-      ],
     };
   }
 

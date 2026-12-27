@@ -501,41 +501,35 @@ describe("auto-chopped map questions", () => {
     expect(res.keep(sts[1].lat, sts[1].lng, 1)).toBe(true);
   });
 
-  it("transit line matching checks whether the seekers' nearest line stops at the hider", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(
-        async () =>
-          new Response(
-            JSON.stringify({
-              elements: [
-                {
-                  type: "relation",
-                  id: 1,
-                  tags: { route: "subway", name: "Metro M1: A → B" },
-                  members: [
-                    { type: "node", role: "stop", lat: 37.78, lon: -122.42 },
-                    { type: "node", role: "stop", lat: 37.78, lon: -122.4 },
-                    { type: "way", role: "", geometry: [{ lat: 37.78, lon: -122.42 }, { lat: 37.78, lon: -122.4 }] },
-                  ],
-                },
-              ],
-            }),
-            { status: 200, headers: { "Content-Type": "application/json" } },
-          ),
-      ),
-    );
+  it("transit line matching is a manual field check — no auto-answer and no auto-chop", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
     const seeker = { lat: 37.78, lng: -122.418 };
     const hider = { lat: 37.78, lng: -122.419 };
-    const p = pending({ category: "matching", kind: "transit-line", at: seeker, params: {} });
-    const res = await computeAnswer(p, ctx(hider));
+    const p = pending({ category: "matching", kind: "field-match", label: "Transit line", at: seeker, params: {} });
+    await expect(computeAnswer(p, ctx(hider))).rejects.toThrow(/needs the hider's answer/);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    const yes = await computeAnswer(p, ctx(hider), "yes");
+    expect(yes.answer).toBe("yes");
+    expect(yes.label).toBe("Yes · stops there");
+    expect(yes.negative).toBe(false);
+    expect(yes.areaOps).toBeUndefined();
+    expect(yes.keep(37.7, -122.5, 99)).toBe(true);
+
+    const no = await computeAnswer(p, ctx(hider), "no");
+    expect(no.answer).toBe("no");
+    expect(no.label).toBe("No · doesn't stop there");
+    expect(no.negative).toBe(true);
+    expect(no.keep(37.7, -122.5, 99)).toBe(true);
+  });
+
+  it("legacy saved transit-line questions also require the hider's manual answer", async () => {
+    const p = pending({ category: "matching", kind: "transit-line", label: "Transit line", at: center, params: {} });
+    await expect(computeAnswer(p, ctx(center))).rejects.toThrow(/needs the hider's answer/);
+    const res = await computeAnswer(p, ctx(center), "yes");
     expect(res.answer).toBe("yes");
-    expect(res.keep(hider.lat, hider.lng, 0)).toBe(true);
-    expect(res.keep(37.76, -122.44, 1)).toBe(false);
-    // Area rule: a 220 m vector buffer around the line's stop points.
-    const op = res.areaOps?.[0];
-    expect(op).toMatchObject({ kind: "buffer", keepInside: true, paths: [], radiusM: 220 });
-    if (op?.kind === "buffer") expect(op.points).toHaveLength(2);
+    expect(res.label).toBe("Yes · stops there");
   });
 
   it("landmass matching compares which OSM island (or the mainland) each point is on", async () => {

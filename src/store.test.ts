@@ -11,6 +11,7 @@ import {
   useGame,
 } from "./store";
 import { buildPending } from "./lib/pending";
+import { manualAnswerOptions } from "./lib/solver";
 import { getDefsFor } from "./data/questions";
 import { getCard } from "./data/cards";
 import { clearAdminCaches, clearPoiCache, clearStationCache } from "./lib/external";
@@ -498,6 +499,27 @@ describe("photo, field and manual answers", () => {
     expect(s.history[0].eliminated).toBe(0);
     expect(s.board!.remaining).toBe(6);
     expect(s.draws[0].cards).toHaveLength(4);
+  });
+
+  it("transit line matching is a manual field check in Standard and Expert (never auto-answered or auto-chopped)", async () => {
+    for (const mode of ["standard", "expert"] as const) {
+      if (mode === "expert") {
+        useGame.getState().resetToSetup();
+      }
+      start({ mode }, false);
+      const field = def(mode, "small", "matching", "Transit line");
+      expect(field.kind).toBe("field-match");
+      const pq = ask(field);
+      expect(pq.prompt).toBe("Does my nearest transit line stop at your station?");
+      expect(manualAnswerOptions(pq).map((o) => o.label)).toEqual(["Yes, it stops there", "No, it doesn't stop there"]);
+      await useGame.getState().answerPending("no");
+      const s = useGame.getState();
+      expect(s.history[0].answer).toBe("no");
+      expect(s.history[0].answerLabel).toBe("No · doesn't stop there");
+      expect(s.history[0].eliminated).toBe(0);
+      expect(s.board!.remaining).toBe(6);
+      expect(s.board!.areaOps).toEqual([]);
+    }
   });
 });
 

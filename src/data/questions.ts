@@ -105,13 +105,15 @@ function promptFor(def: QuestionDef, units: Units, customLabel?: string): string
     case "poi-match":
       return `Is your nearest ${poi!.article.slice(2)} the same as my nearest ${poi!.article.slice(2)}?`;
     case "field-match":
-      return def.label === "Foreign country"
-        ? "Is your foreign country the same as mine?"
-        : def.label === "Degree of latitude"
-          ? "Is your degree of latitude the same as mine?"
-          : def.label === "Degree of longitude"
-            ? "Is your degree of longitude the same as mine?"
-            : `Is your nearest ${def.label.toLowerCase()} the same as mine?`;
+      return def.label === "Transit line"
+        ? "Does my nearest transit line stop at your station?"
+        : def.label === "Foreign country"
+          ? "Is your foreign country the same as mine?"
+          : def.label === "Degree of latitude"
+            ? "Is your degree of latitude the same as mine?"
+            : def.label === "Degree of longitude"
+              ? "Is your degree of longitude the same as mine?"
+              : `Is your nearest ${def.label.toLowerCase()} the same as mine?`;
     case "poi-measure":
     case "field-measure":
     case "water-measure":
@@ -207,17 +209,17 @@ function standardMatching(): QuestionDef[] {
     for (const [label, poi, icon] of items) {
       n++;
       const isAdmin = group === "Administrative divisions";
+      // Transit line is a manual field check (the hider verifies whether the seekers' nearest
+      // line stops at their station) rather than an auto-solved OSM route lookup.
       const kind: QuestionDef["kind"] = poi
         ? "poi-match"
         : isAdmin
           ? "admin-match"
-          : label === "Transit line"
-            ? "transit-line"
-            : label === "Station name length"
-              ? "station-name-length"
-              : label === "Landmass"
-                ? "landmass"
-                : "field-match";
+          : label === "Station name length"
+            ? "station-name-length"
+            : label === "Landmass"
+              ? "landmass"
+              : "field-match";
       out.push({
         id: `sm-${n}`,
         mode: "standard",
@@ -581,9 +583,7 @@ function expertMatching(): QuestionDef[] {
                 ? "landmass"
                 : label === "Major body of water"
                   ? "water-match"
-                  : label === "Transit line"
-                    ? "transit-line"
-                    : "field-match";
+                  : "field-match";
       out.push({
         id: `em-${n}`,
         mode: "expert",
@@ -687,7 +687,6 @@ export function isAutoComputableKind(kind: QuestionDef["kind"], hasPoi: boolean)
     case "admin-match":
     case "weather":
     case "station-name-length":
-    case "transit-line":
     case "landmass":
     case "water-match":
     case "water-measure":
