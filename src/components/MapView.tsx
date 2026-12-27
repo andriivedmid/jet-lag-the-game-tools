@@ -656,8 +656,8 @@ function drawPreview(group: L.LayerGroup, preview: MapPreview) {
         pane: "previewPane",
         radius: 4.5,
         color: "#121826",
-        weight: 1.4,
-        fillColor: "#ffd05a",
+        weight: 1.6,
+        fillColor: "#ff5d3a", // coral POIs — never the same gold as possible transit stations
         fillOpacity: 1,
       });
       marker.bindTooltip(f.name, { direction: "top", offset: [0, -5], className: "poi-tooltip", opacity: 1 });

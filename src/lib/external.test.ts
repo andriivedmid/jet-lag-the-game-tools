@@ -255,4 +255,26 @@ describe("POI search beyond the board", () => {
     const res = await fetchPois("museum", bounds, false, { reach: { center: { lat: 37.77, lng: -122.4 }, radiusM: 3000 } });
     expect(res.features.map((f) => f.name)).toContain("Reach Museum");
   });
+
+  it("ignores zoo exhibits and clusters nearby parks into one feature", async () => {
+    const parkBounds: Bounds = { south: 50.445, west: 30.45, north: 50.455, east: 30.47 };
+    const elements = [
+      { type: "way", id: 1, center: { lat: 50.4502, lon: 30.4661 }, tags: { leisure: "park" } },
+      { type: "way", id: 2, center: { lat: 50.4503, lon: 30.4663 }, tags: { leisure: "park" } },
+      { type: "way", id: 3, center: { lat: 50.4504, lon: 30.4665 }, tags: { leisure: "park" } },
+      { type: "way", id: 4, center: { lat: 50.45025, lon: 30.4662 }, tags: { leisure: "park", attraction: "animal", name: "Southern Cassowary" } },
+      { type: "way", id: 5, center: { lat: 50.448, lon: 30.455 }, tags: { leisure: "park", name: "Far Park" } },
+    ];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify({ elements }), { status: 200, headers: { "Content-Type": "application/json" } })),
+    );
+    const res = await fetchPois("park", parkBounds);
+    expect(res.features).toHaveLength(2);
+    expect(res.features.map((f) => f.id)).not.toContain("way/4"); // zoo exhibit not a park
+    expect(res.features.some((f) => f.name === "Far Park")).toBe(true);
+    const cluster = res.features.find((f) => f.name !== "Far Park")!;
+    expect(["way/1", "way/2", "way/3"]).toContain(cluster.id);
+    expect(cluster.lat).toBeCloseTo((50.4502 + 50.4503 + 50.4504) / 3, 4);
+  });
 });

@@ -331,6 +331,74 @@ function boardCoverageSamples(bounds: Bounds): { points: LatLng[]; halfDiagM: nu
   return { points, halfDiagM: Math.hypot(halfLatM, halfLngM) };
 }
 
+function poiClusterRadiusM(poi: PoiKey): number {
+  if (poi === "park") return 220; // adjacent lawns/sections of one park, or tiny unnamed fragments
+  if (poi === "mountain" || poi === "major-city") return 80;
+  return 120; // duplicate buildings/entrances of the same venue
+}
+
+/**
+ * Collapse same-category POIs that sit within `radiusM` of each other into one feature.
+ * Representative keeps the first real name (if any) at the component centroid.
+ */
+function clusterPoiFeatures(poi: PoiKey, features: PoiFeature[]): PoiFeature[] {
+  if (features.length <= 1) return features;
+  const radiusM = poiClusterRadiusM(poi);
+  const label = POI_META[poi].label;
+  const meanLat = features.reduce((s, f) => s + f.lat, 0) / features.length;
+  const stepLat = (radiusM * 0.9) / 111195;
+  const stepLng = stepLat / Math.max(0.05, Math.cos((meanLat * Math.PI) / 180));
+  const cellKey = (lat: number, lng: number) => `${Math.floor(lat / stepLat)}:${Math.floor(lng / stepLng)}`;
+  const buckets = new Map<string, number[]>();
+  features.forEach((f, i) => {
+    const k = cellKey(f.lat, f.lng);
+    const list = buckets.get(k);
+    if (list) list.push(i);
+    else buckets.set(k, [i]);
+  });
+  const isFallbackName = (name: string) => name.startsWith(`${label} (`) && name.endsWith(")");
+  const visited = new Uint8Array(features.length);
+  const out: PoiFeature[] = [];
+  for (let start = 0; start < features.length; start++) {
+    if (visited[start]) continue;
+    visited[start] = 1;
+    const queue = [start];
+    const comp: PoiFeature[] = [];
+    while (queue.length) {
+      const idx = queue.pop()!;
+      const cur = features[idx];
+      comp.push(cur);
+      const cx = Math.floor(cur.lat / stepLat);
+      const cy = Math.floor(cur.lng / stepLng);
+      for (let dx = -2; dx <= 2; dx++) {
+        for (let dy = -2; dy <= 2; dy++) {
+          const list = buckets.get(`${cx + dx}:${cy + dy}`);
+          if (!list) continue;
+          for (const j of list) {
+            if (visited[j]) continue;
+            if (haversineMeters(cur, features[j]) < radiusM) {
+              visited[j] = 1;
+              queue.push(j);
+            }
+          }
+        }
+      }
+    }
+    if (comp.length === 1) {
+      out.push(comp[0]);
+      continue;
+    }
+    const rep = comp.find((f) => !isFallbackName(f.name)) ?? comp[0];
+    out.push({
+      id: rep.id,
+      name: rep.name,
+      lat: comp.reduce((s, f) => s + f.lat, 0) / comp.length,
+      lng: comp.reduce((s, f) => s + f.lng, 0) / comp.length,
+    });
+  }
+  return out;
+}
+
 async function fetchPoisUncached(poi: PoiKey, bounds: Bounds, opts?: PoiSearchOptions): Promise<PoiResult> {
   const limit = poi === "park" ? 2000 : poi === "major-city" ? 200 : 1500;
   let features: PoiFeature[] = [];
@@ -353,20 +421,21 @@ async function fetchPoisUncached(poi: PoiKey, bounds: Bounds, opts?: PoiSearchOp
     const c = opts.reach.center;
     const reachBox = expandBoundsMeters({ south: c.lat, north: c.lat, west: c.lng, east: c.lng }, opts.reach.radiusM + 1);
     await queryBox(reachBox);
-    return { features, truncated };
+    return { features: clusterPoiFeatures(poi, features), truncated };
   }
 
   // Start inside the board. If there are none at all, progressively widen around the board
   // until we find the nearest ones (e.g. commercial airports outside a city boundary).
   await queryBox(bounds);
-  if (!features.length) {
+  if (!clusterPoiFeatures(poi, features).length) {
     let radiusM = 25_000;
-    for (let k = 0; k < 6 && !features.length; k++) {
+    for (let k = 0; k < 6 && !clusterPoiFeatures(poi, features).length; k++) {
       await queryBox(expandBoundsMeters(bounds, radiusM));
       radiusM *= 2;
     }
   }
-  if (!features.length) return { features: [], truncated };
+  const initial = clusterPoiFeatures(poi, features);
+  if (!initial.length) return { features: [], truncated };
 
   // For every spot on the board, its nearest POI must be fetched. Let x be the largest
   // distance from any board spot to the nearest POI we already have; any still-missing
@@ -375,19 +444,19 @@ async function fetchPoisUncached(poi: PoiKey, bounds: Bounds, opts?: PoiSearchOp
   const samples = boardCoverageSamples(bounds);
   let maxNearestM = 0;
   for (const p of samples.points) {
-    const d = nearestPoiToPoint(features, p).distanceM;
+    const d = nearestPoiToPoint(initial, p).distanceM;
     if (d > maxNearestM) maxNearestM = d;
   }
   const boardPadM = maxNearestM + samples.halfDiagM + 1;
   let finalBox = expandBoundsMeters(bounds, boardPadM);
   for (const p of opts?.points ?? []) {
-    const d = nearestPoiToPoint(features, p).distanceM;
+    const d = nearestPoiToPoint(initial, p).distanceM;
     if (!Number.isFinite(d)) continue;
     const pointBox = expandBoundsMeters({ south: p.lat, north: p.lat, west: p.lng, east: p.lng }, d + 1);
     finalBox = unionBounds(finalBox, pointBox);
   }
   await queryBox(finalBox);
-  return { features, truncated };
+  return { features: clusterPoiFeatures(poi, features), truncated };
 }
 
 function normalizePois(poi: PoiKey, elements: OverpassElement[], limit: number): PoiResult {
@@ -403,6 +472,9 @@ function normalizePois(poi: PoiKey, elements: OverpassElement[], limit: number):
     const id = `${el.type ?? "n"}/${el.id ?? features.length}`;
     if (seen.has(id)) continue;
     seen.add(id);
+    // Zoo enclosures/exhibits are often mapped as leisure=park + attraction=animal; they are
+    // not parks for matching questions.
+    if (poi === "park" && tags.attraction) continue;
     if (poi === "airport") {
       const code = tags.iata || id;
       if (iataSeen.has(code)) continue;
