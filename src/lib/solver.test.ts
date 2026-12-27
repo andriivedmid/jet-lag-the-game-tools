@@ -1,0 +1,478 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { AdminArea, Bounds, LatLng, PendingQuestion, TransitStation, WeatherTable } from "../types";
+import { boundsFor, cellIndexAt, haversineMeters, makeCellCenters } from "./geo";
+import {
+  adminDivisionFor,
+  clearAdminCaches,
+  clearPoiCache,
+  clearStationCache,
+  nearestAmong,
+  nearestPoiToPoint,
+  parseAdminString,
+  sampleWeather,
+  sortAdminHierarchy,
+  weatherValueLabel,
+} from "./external";
+import { computeAnswer, rewardFor, type SolverContext } from "./solver";
+
+const center: LatLng = { lat: 37.7749, lng: -122.4194 };
+const bounds: Bounds = boundsFor(center, 2.5);
+const { lats, lngs } = makeCellCenters(bounds, 84);
+
+function ctx(hider: LatLng, units: "imperial" | "metric" = "imperial", stations: TransitStation[] = []): SolverContext {
+  return { bounds, hider, units, mode: "standard", size: "small", stations };
+}
+
+function pending(overrides: Partial<PendingQuestion>): PendingQuestion {
+  return {
+    id: "q1",
+    defId: "test",
+    mode: "standard",
+    category: "radar",
+    kind: "radar",
+    group: "test",
+    label: "test",
+    icon: "📡",
+    prompt: "test",
+    at: center,
+    askedAtSec: 0,
+    repeatCount: 0,
+    askKey: "test",
+    params: {},
+    ...overrides,
+  };
+}
+
+function countKept(filter: (lat: number, lng: number, i: number) => boolean): number {
+  let kept = 0;
+  for (let i = 0; i < lats.length; i++) if (filter(lats[i], lngs[i], i)) kept++;
+  return kept;
+}
+
+/** Evaluate a keep predicate at the grid cell closest to a lat/lng. */
+function keptAt(
+  res: { keep: (lat: number, lng: number, i: number) => boolean },
+  lat: number,
+  lng: number,
+  b: Bounds = bounds,
+  la: Float64Array = lats,
+  ln: Float64Array = lngs,
+): boolean {
+  const i = cellIndexAt(b, 84, { lat, lng });
+  return res.keep(la[i], ln[i], i);
+}
+
+beforeEach(() => {
+  clearAdminCaches();
+  clearPoiCache();
+  clearStationCache();
+});
+afterEach(() => {
+  vi.restoreAllMocks();
+  clearAdminCaches();
+  clearPoiCache();
+});
+
+describe("radar", () => {
+  it("answers yes inside the radius, keeps the disc and removes the outside", async () => {
+    const hider = { lat: center.lat + 0.004, lng: center.lng + 0.003 };
+    const p = pending({ params: { radiusM: 1609.344, radiusLabel: "1 mi" } });
+    const res = await computeAnswer(p, ctx(hider));
+    expect(res.answer).toBe("yes");
+    expect(res.label).toBe("Yes");
+    expect(res.negative).toBe(false);
+    const kept = countKept(res.keep);
+    expect(kept).toBeGreaterThan(7056 * 0.28);
+    expect(kept).toBeLessThan(7056 * 0.36);
+    expect(res.keep(hider.lat, hider.lng, 0)).toBe(true);
+  });
+
+  it("answers no outside the radius, keeps the outside ring and removes the disc", async () => {
+    const hider = { lat: center.lat + 0.03, lng: center.lng + 0.01 };
+    const p = pending({ params: { radiusM: 1609.344, radiusLabel: "1 mi" } });
+    const res = await computeAnswer(p, ctx(hider));
+    expect(res.answer).toBe("no");
+    expect(res.negative).toBe(true);
+    expect(res.keep(hider.lat, hider.lng, 0)).toBe(true);
+    expect(res.keep(center.lat, center.lng, 0)).toBe(false);
+    const inside = countKept((lat, lng) => haversineMeters({ lat, lng }, center) <= 1609.344 + 0.01);
+    expect(countKept(res.keep)).toBeCloseTo(7056 - inside, -2);
+  });
+
+  it("expert mode reward doubles on a No and stays normal on a Yes", () => {
+    const rNo = rewardFor(pending({ mode: "expert", category: "radar" }), "expert", {
+      answer: "no",
+      label: "No",
+      detail: "",
+      negative: true,
+      keep: () => true,
+    });
+    expect(rNo).toEqual({ draw: 4, keep: 2 });
+    const rYes = rewardFor(pending({ mode: "expert", category: "radar" }), "expert", {
+      answer: "yes",
+      label: "Yes",
+      detail: "",
+      negative: false,
+      keep: () => true,
+    });
+    expect(rYes).toEqual({ draw: 2, keep: 1 });
+  });
+});
+
+describe("thermometer", () => {
+  it("compares the hider's distance before and after the seekers move", async () => {
+    const from = { lat: center.lat, lng: center.lng };
+    const at = { lat: center.lat + 0.02, lng: center.lng };
+    const hider = { lat: center.lat + 0.03, lng: center.lng };
+    const p = pending({ category: "thermometer", kind: "thermometer", at, from, params: { distanceM: 1600, distanceLabel: "1 mi" } });
+    const res = await computeAnswer(p, ctx(hider));
+    expect(res.answer).toBe("hotter");
+    expect(res.negative).toBe(false);
+    expect(keptAt(res, hider.lat, hider.lng)).toBe(true);
+    expect(keptAt(res, center.lat - 0.01, center.lng)).toBe(false);
+  });
+
+  it("answers colder and doubles the expert reward", async () => {
+    const from = { lat: center.lat, lng: center.lng };
+    const at = { lat: center.lat + 0.02, lng: center.lng };
+    const hider = { lat: center.lat - 0.03, lng: center.lng };
+    const p = pending({ mode: "expert", category: "thermometer", kind: "thermometer", at, from, params: { distanceM: 1600, distanceLabel: "1 mi" } });
+    const res = await computeAnswer(p, ctx(hider));
+    expect(res.answer).toBe("colder");
+    expect(res.negative).toBe(true);
+    expect(rewardFor(p, "expert", res)).toEqual({ draw: 4, keep: 2 });
+  });
+});
+
+describe("coordinate matching", () => {
+  it("chops to the hider's latitude degree band when the seekers are in a different band", async () => {
+    const b: Bounds = boundsFor({ lat: 37.999, lng: -122.4194 }, 2.5);
+    const c = makeCellCenters(b, 84);
+    const c2: SolverContext = { bounds: b, hider: { lat: 38.02, lng: b.west + 0.01 }, units: "imperial", mode: "standard", size: "small", stations: [] };
+    const seeker = { lat: 37.98, lng: (b.east + b.west) / 2 };
+    const p = pending({ category: "matching", kind: "coord-match", at: seeker, params: { axis: "lat" } });
+    const res = await computeAnswer(p, c2);
+    expect(res.answer).toBe("no");
+    expect(res.negative).toBe(true);
+    expect(keptAt(res, 38.01, seeker.lng, b, c.lats, c.lngs)).toBe(true);
+    expect(keptAt(res, 37.97, seeker.lng, b, c.lats, c.lngs)).toBe(false);
+    let kept = 0;
+    let band38 = 0;
+    for (let i = 0; i < c.lats.length; i++) {
+      if (res.keep(c.lats[i], c.lngs[i], i)) kept++;
+      if (Math.floor(c.lats[i]) === 38) band38++;
+    }
+    expect(kept).toBe(band38);
+    expect(band38).toBeGreaterThan(0);
+    expect(band38).toBeLessThan(7056);
+  });
+
+  it("answers yes when both are in the same degree band and keeps that band only", async () => {
+    const b: Bounds = boundsFor({ lat: 37.999, lng: -122.4194 }, 2.5);
+    const c = makeCellCenters(b, 84);
+    const c2: SolverContext = { bounds: b, hider: { lat: 37.99, lng: b.west + 0.01 }, units: "imperial", mode: "standard", size: "small", stations: [] };
+    const seeker = { lat: 37.98, lng: (b.east + b.west) / 2 };
+    const p = pending({ category: "matching", kind: "coord-match", at: seeker, params: { axis: "lat" } });
+    const res = await computeAnswer(p, c2);
+    expect(res.answer).toBe("yes");
+    expect(keptAt(res, 37.97, seeker.lng, b, c.lats, c.lngs)).toBe(true);
+    expect(keptAt(res, 38.01, seeker.lng, b, c.lats, c.lngs)).toBe(false);
+  });
+});
+
+describe("administrative divisions & country", () => {
+  const COUNTRY: AdminArea = { level: 2, id: "3600000002", name: "Countryland" };
+  const NEIGHBOR: AdminArea = { level: 2, id: "3600000099", name: "Neighborland" };
+  const NORTH: AdminArea = { level: 4, id: "3600000004", name: "North State" };
+  const SOUTH: AdminArea = { level: 4, id: "3600000005", name: "South State" };
+  const ALPHA_COUNTY: AdminArea = { level: 6, id: "3600000006", name: "Alpha County" };
+  const ALPHA_CITY: AdminArea = { level: 6, id: "3600000007", name: "Alpha City" };
+  const BETA_COUNTY: AdminArea = { level: 6, id: "3600000008", name: "Beta County" };
+  const BETA_CITY: AdminArea = { level: 8, id: "3600000009", name: "Beta City" };
+  const GAMMA_COUNTY: AdminArea = { level: 6, id: "3600000010", name: "Gamma County" };
+  const GAMMA_CITY: AdminArea = { level: 8, id: "3600000011", name: "Gamma City" };
+
+  const STATIONS: TransitStation[] = [
+    { id: "node/101", name: "Alpha", lat: 37.78, lng: -122.42, kind: "subway" },
+    { id: "node/102", name: "Beta", lat: 37.76, lng: -122.43, kind: "rail" },
+    { id: "node/103", name: "Gamma", lat: 37.79, lng: -122.41, kind: "tram" },
+    { id: "node/104", name: "Delta", lat: 37.77, lng: -122.44, kind: "ferry" },
+  ];
+
+  function convNode(id: number, name: string, areas: AdminArea[]) {
+    return {
+      type: "node",
+      id,
+      tags: { name, admin_is_in: areas.map((a) => `{${a.level}:${a.name}|${a.id}}`).join(";") },
+    };
+  }
+
+  function mockAdminFetch(seekerAreas: AdminArea[]) {
+    const elements = [
+      convNode(101, "Alpha", [COUNTRY, NORTH, ALPHA_COUNTY, ALPHA_CITY]),
+      convNode(102, "Beta", [COUNTRY, NORTH, BETA_COUNTY, BETA_CITY]),
+      convNode(103, "Gamma", [NEIGHBOR, SOUTH, GAMMA_COUNTY, GAMMA_CITY]),
+      // Delta (node/104) intentionally has no admin data → must never be eliminated.
+    ];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: unknown, init?: { body?: string }) => {
+        const body = decodeURIComponent(String(init?.body ?? ""));
+        if (body.includes("admin_is_in")) {
+          return new Response(JSON.stringify({ elements }), { status: 200, headers: { "Content-Type": "application/json" } });
+        }
+        const pointEls = seekerAreas.map((a) => ({
+          type: "area",
+          id: Number(a.id),
+          tags: { admin_level: String(a.level), name: a.name },
+        }));
+        return new Response(JSON.stringify({ elements: pointEls }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }),
+    );
+  }
+
+  const seekerAreas = [NEIGHBOR, NORTH, ALPHA_COUNTY, ALPHA_CITY];
+
+  function adminPending(rank: number, mode: "standard" | "expert" = "standard"): PendingQuestion {
+    return pending({
+      mode,
+      category: "matching",
+      kind: "admin-match",
+      at: center,
+      params: { adminRank: rank },
+    });
+  }
+
+  it("parses admin strings and orders divisions by admin level (county before city on ties)", () => {
+    const parsed = parseAdminString("{2:Countryland|3600000002};{4:North State|3600000004};{6:Alpha County|3600000006};{6:Alpha City|3600000007};");
+    expect(parsed).toHaveLength(4);
+    expect(parsed[0]).toEqual(COUNTRY);
+    const sorted = sortAdminHierarchy([COUNTRY, NORTH, ALPHA_CITY, ALPHA_COUNTY]);
+    expect(sorted.map((a) => a.name)).toEqual(["Countryland", "North State", "Alpha County", "Alpha City"]);
+    // Ranks use one division per distinct admin level: country, state, (state+county+city→) county/city, none.
+    // Alpha has both "Alpha County" and "Alpha City" at level 6; the shorter canonical name wins.
+    expect(adminDivisionFor(sorted, 0)?.name).toBe("Countryland");
+    expect(adminDivisionFor(sorted, 1)?.name).toBe("North State");
+    expect(adminDivisionFor(sorted, 2)?.name).toBe("Alpha City");
+    expect(adminDivisionFor(sorted, 3)).toBeNull();
+    expect(adminDivisionFor(sorted, 4)).toBeNull();
+    expect(adminDivisionFor(parsed, 2)?.name).toBe("Alpha City");
+    // A point with a level-8 city has that city as its 3rd division.
+    expect(adminDivisionFor([COUNTRY, NORTH, BETA_COUNTY, BETA_CITY], 2)?.name).toBe("Beta County");
+    expect(adminDivisionFor([COUNTRY, NORTH, BETA_COUNTY, BETA_CITY], 3)?.name).toBe("Beta City");
+  });
+
+  it("1st admin division: Yes keeps stations in the same state, eliminates others, and leaves unknown stations", async () => {
+    mockAdminFetch(seekerAreas);
+    // Hider at Alpha (North State); seeker also in North State.
+    const res = await computeAnswer(adminPending(1), ctx(STATIONS[0], "imperial", STATIONS));
+    expect(res.answer).toBe("yes");
+    expect(res.negative).toBe(false);
+    expect(res.detail).toContain("North State");
+    expect(res.keep(STATIONS[0].lat, STATIONS[0].lng, 0)).toBe(true); // Alpha: North State
+    expect(res.keep(STATIONS[1].lat, STATIONS[1].lng, 1)).toBe(true); // Beta: North State
+    expect(res.keep(STATIONS[2].lat, STATIONS[2].lng, 2)).toBe(false); // Gamma: South State
+    expect(res.keep(STATIONS[3].lat, STATIONS[3].lng, 3)).toBe(true); // Delta: unknown → kept
+  });
+
+  it("2nd admin division: Yes keeps only stations in the same county/city division", async () => {
+    mockAdminFetch(seekerAreas); // seeker 2nd division = Alpha City (canonical level 6)
+    const res = await computeAnswer(adminPending(2), ctx(STATIONS[0], "imperial", STATIONS));
+    expect(res.answer).toBe("yes");
+    expect(res.detail).toContain("Alpha City");
+    expect(res.keep(STATIONS[0].lat, STATIONS[0].lng, 0)).toBe(true); // Alpha City
+    expect(res.keep(STATIONS[1].lat, STATIONS[1].lng, 1)).toBe(false); // Beta County
+    expect(res.keep(STATIONS[2].lat, STATIONS[2].lng, 2)).toBe(false); // Gamma County
+    expect(res.keep(STATIONS[3].lat, STATIONS[3].lng, 3)).toBe(true); // unknown
+  });
+
+  it("3rd admin division: Yes keeps stations with no 3rd division while eliminating stations that have one", async () => {
+    mockAdminFetch(seekerAreas); // seeker has no level-8+ area → 3rd division = none
+    const res = await computeAnswer(adminPending(3), ctx(STATIONS[0], "imperial", STATIONS));
+    expect(res.answer).toBe("yes");
+    expect(res.detail).toContain("none mapped");
+    expect(res.keep(STATIONS[0].lat, STATIONS[0].lng, 0)).toBe(true); // Alpha: none (matches seekers)
+    expect(res.keep(STATIONS[1].lat, STATIONS[1].lng, 1)).toBe(false); // Beta: Beta City
+    expect(res.keep(STATIONS[2].lat, STATIONS[2].lng, 2)).toBe(false); // Gamma: Gamma City
+    expect(res.keep(STATIONS[3].lat, STATIONS[3].lng, 3)).toBe(true); // unknown
+  });
+
+  it("2nd admin division: No from a different county eliminates the seeker's division and doubles Expert reward", async () => {
+    mockAdminFetch(seekerAreas);
+    const res = await computeAnswer(adminPending(2, "expert"), ctx(STATIONS[1], "imperial", STATIONS));
+    expect(res.answer).toBe("no");
+    expect(res.negative).toBe(true);
+    expect(res.detail).toContain("Beta County");
+    expect(res.detail).toContain("Alpha City");
+    expect(res.keep(STATIONS[0].lat, STATIONS[0].lng, 0)).toBe(false); // Alpha City == seeker → ruled out
+    expect(res.keep(STATIONS[1].lat, STATIONS[1].lng, 1)).toBe(true); // Beta County
+    expect(res.keep(STATIONS[2].lat, STATIONS[2].lng, 2)).toBe(true); // Gamma County
+    expect(res.keep(STATIONS[3].lat, STATIONS[3].lng, 3)).toBe(true); // unknown
+    expect(rewardFor(adminPending(2, "expert"), "expert", res)).toEqual({ draw: 4, keep: 2 });
+  });
+
+  it("country matching compares admin_level 2 and eliminates stations in the seekers' country on No", async () => {
+    mockAdminFetch(seekerAreas); // seekers in Neighborland (Gamma's country)
+    const res = await computeAnswer(adminPending(0), ctx(STATIONS[0], "imperial", STATIONS));
+    expect(res.answer).toBe("no");
+    expect(res.detail).toContain("Countryland");
+    expect(res.detail).toContain("Neighborland");
+    expect(res.keep(STATIONS[0].lat, STATIONS[0].lng, 0)).toBe(true); // Countryland
+    expect(res.keep(STATIONS[1].lat, STATIONS[1].lng, 1)).toBe(true); // Countryland
+    expect(res.keep(STATIONS[2].lat, STATIONS[2].lng, 2)).toBe(false); // Neighborland == seeker
+    expect(res.keep(STATIONS[3].lat, STATIONS[3].lng, 3)).toBe(true); // unknown
+  });
+
+  it("4th admin division: when neither side has a 4th division mapped, both are 'none mapped'", async () => {
+    mockAdminFetch(seekerAreas);
+    const res = await computeAnswer(adminPending(4), ctx(STATIONS[0], "imperial", STATIONS));
+    expect(res.answer).toBe("yes");
+    expect(res.detail).toContain("none mapped");
+    for (let i = 0; i < STATIONS.length; i++) expect(res.keep(STATIONS[i].lat, STATIONS[i].lng, i)).toBe(true);
+  });
+});
+
+describe("matching & measuring with OpenStreetMap POIs", () => {
+  const museums = [
+    { type: "node", id: 1, lat: 37.78, lon: -122.42, tags: { name: "North Museum" } },
+    { type: "node", id: 2, lat: 37.75, lon: -122.44, tags: { name: "South Museum" } },
+    { type: "node", id: 3, lat: 37.76, lon: -122.4, tags: { name: "East Museum" } },
+  ];
+
+  function mockOverpass(elements: Array<Record<string, unknown>>) {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify({ elements }), { status: 200, headers: { "Content-Type": "application/json" } })),
+    );
+  }
+
+  it("same nearest museum: keeps the seeker's Voronoi region, removes the rest", async () => {
+    mockOverpass(museums);
+    const seeker = { lat: 37.775, lng: -122.419 };
+    const hider = { lat: 37.779, lng: -122.42 };
+    const p = pending({ category: "matching", kind: "poi-match", at: seeker, params: { poiKey: "museum" } });
+    const res = await computeAnswer(p, ctx(hider));
+    expect(res.answer).toBe("yes");
+    expect(res.detail).toContain("North Museum");
+    expect(keptAt(res, 37.779, -122.42)).toBe(true);
+    expect(keptAt(res, 37.75, -122.44)).toBe(false);
+    expect(keptAt(res, 37.76, -122.4)).toBe(false);
+  });
+
+  it("different nearest museum: keeps everything except the seeker's region", async () => {
+    mockOverpass(museums);
+    const seeker = { lat: 37.775, lng: -122.419 };
+    const hider = { lat: 37.752, lng: -122.441 };
+    const p = pending({ category: "matching", kind: "poi-match", at: seeker, params: { poiKey: "museum" } });
+    const res = await computeAnswer(p, ctx(hider));
+    expect(res.answer).toBe("no");
+    expect(res.negative).toBe(true);
+    expect(res.detail).toContain("South Museum");
+    expect(keptAt(res, 37.779, -122.42)).toBe(false);
+    expect(keptAt(res, 37.752, -122.441)).toBe(true);
+    expect(keptAt(res, 37.76, -122.4)).toBe(true);
+  });
+
+  it("returns a null answer and does not chop when no feature exists", async () => {
+    mockOverpass([]);
+    const p = pending({ category: "matching", kind: "poi-match", at: center, params: { poiKey: "aquarium" } });
+    const res = await computeAnswer(p, ctx(center));
+    expect(res.answer).toBe("null");
+    expect(res.negative).toBe(false);
+    expect(countKept(res.keep)).toBe(7056);
+    expect(rewardFor(p, "expert", { ...res, negative: false })).toEqual({ draw: 2, keep: 1 });
+  });
+
+  it("measuring: closer keeps points nearer a museum than the seekers are", async () => {
+    mockOverpass(museums);
+    const seeker = { lat: 37.765, lng: -122.41 };
+    const hider = { lat: 37.759, lng: -122.404 };
+    const p = pending({ category: "measuring", kind: "poi-measure", at: seeker, params: { poiKey: "museum" } });
+    const res = await computeAnswer(p, ctx(hider));
+    expect(res.answer).toBe("closer");
+    expect(keptAt(res, hider.lat, hider.lng)).toBe(true);
+    expect(keptAt(res, 37.78, -122.45)).toBe(false);
+  });
+
+  it("measuring: further keeps points farther from any museum than the seekers are", async () => {
+    mockOverpass(museums);
+    const seeker = { lat: 37.76, lng: -122.405 };
+    const hider = { lat: 37.79, lng: -122.46 };
+    const p = pending({ category: "measuring", kind: "poi-measure", at: seeker, params: { poiKey: "museum" } });
+    const res = await computeAnswer(p, ctx(hider));
+    expect(res.answer).toBe("further");
+    expect(res.negative).toBe(true);
+    expect(keptAt(res, hider.lat, hider.lng)).toBe(true);
+    expect(keptAt(res, 37.76, -122.405)).toBe(false);
+  });
+
+  it("tentacles: names the nearest in-reach feature and clips to the radius", async () => {
+    mockOverpass(museums);
+    const seeker = { lat: 37.775, lng: -122.419 };
+    const hider = { lat: 37.778, lng: -122.421 };
+    const p = pending({ category: "tentacles", kind: "tentacle", at: seeker, params: { poiKey: "museum", radiusM: 2000, radiusLabel: "1.2 mi" } });
+    const res = await computeAnswer(p, ctx(hider));
+    expect(res.answer).toBe("named");
+    expect(res.label).toBe("North Museum");
+    expect(keptAt(res, hider.lat, hider.lng)).toBe(true);
+    expect(keptAt(res, center.lat, center.lng)).toBe(true);
+    expect(keptAt(res, 37.74, -122.42)).toBe(false);
+    expect(keptAt(res, 37.76, -122.4)).toBe(false);
+    expect(rewardFor(p, "standard", res)).toEqual({ draw: 4, keep: 2 });
+  });
+
+  it("tentacles: says not within reach when the hider is outside the radius", async () => {
+    mockOverpass(museums);
+    const seeker = { lat: 37.775, lng: -122.419 };
+    const hider = { lat: 37.74, lng: -122.42 };
+    const p = pending({ category: "tentacles", kind: "tentacle", at: seeker, params: { poiKey: "museum", radiusM: 1609, radiusLabel: "1 mi" } });
+    const res = await computeAnswer(p, ctx(hider));
+    expect(res.answer).toBe("outside");
+    expect(keptAt(res, hider.lat, hider.lng)).toBe(true);
+    expect(keptAt(res, seeker.lat, seeker.lng)).toBe(false);
+  });
+
+  it("nearest helpers agree on a simple layout", () => {
+    const feats = [
+      { id: "a", name: "A", lat: 0, lng: 0 },
+      { id: "b", name: "B", lat: 0, lng: 1 },
+    ];
+    expect(nearestAmong(feats, { lat: 0, lng: 0.1 })).toBe(0);
+    expect(nearestAmong(feats, { lat: 0, lng: 0.9 })).toBe(1);
+    expect(nearestPoiToPoint(feats, { lat: 0, lng: 0.9 }).index).toBe(1);
+  });
+});
+
+describe("weather sampling", () => {
+  const table: WeatherTable = {
+    bounds,
+    k: 2,
+    values: {
+      temperature: [10, 20, 10, 20],
+      humidity: [50, 50, 50, 50],
+      wind: [0, 0, 0, 0],
+      rain: [0, 0, 0, 0],
+      air: [20, 20, 20, 20],
+    },
+  };
+
+  it("bilinearly interpolates a linear field", () => {
+    const mid = sampleWeather(table, (bounds.south + bounds.north) / 2, (bounds.west + bounds.east) / 2, "temperature");
+    expect(mid).toBeCloseTo(15, 6);
+    expect(sampleWeather(table, bounds.south, bounds.west, "temperature")).toBeCloseTo(10, 6);
+    expect(sampleWeather(table, bounds.north, bounds.east, "temperature")).toBeCloseTo(20, 6);
+  });
+
+  it("clamps points outside the bounds to the edge", () => {
+    expect(sampleWeather(table, bounds.south - 5, bounds.west - 5, "temperature")).toBeCloseTo(10, 6);
+    expect(sampleWeather(table, bounds.north + 5, bounds.east + 5, "temperature")).toBeCloseTo(20, 6);
+  });
+
+  it("formats values for both unit systems", () => {
+    expect(weatherValueLabel("temperature", 10, "metric")).toBe("10°C");
+    expect(weatherValueLabel("temperature", 10, "imperial")).toBe("50°F");
+    expect(weatherValueLabel("wind", 10, "imperial")).toBe("6 mph");
+    expect(weatherValueLabel("humidity", 53.6, "metric")).toBe("54%");
+    expect(weatherValueLabel("air", 33.2, "metric")).toBe("33 EAQI");
+  });
+});

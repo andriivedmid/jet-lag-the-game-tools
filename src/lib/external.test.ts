@@ -1,0 +1,116 @@
+import { describe, expect, it } from "vitest";
+import {
+  isInactiveStation,
+  normalizeStations,
+  stationAdminQuery,
+  stationKind,
+  stationQuery,
+  type OverpassElement,
+} from "./external";
+
+function el(id: number, lat: number, lng: number, tags: Record<string, string>): OverpassElement {
+  return { type: "node", id, lat, lon: lng, tags };
+}
+
+describe("station classification", () => {
+  it("classifies metro, tram/light-rail, train and other modes from OSM tags", () => {
+    expect(stationKind({ railway: "station", station: "subway", subway: "yes" })).toBe("subway");
+    expect(stationKind({ railway: "subway" })).toBe("subway");
+    expect(stationKind({ railway: "tram_stop", tram: "yes" })).toBe("tram");
+    expect(stationKind({ railway: "tram_stop", tram: "yes", light_rail: "yes" })).toBe("tram");
+    expect(stationKind({ railway: "station", station: "light_rail", light_rail: "yes" })).toBe("tram");
+    expect(stationKind({ railway: "halt", station: "light_rail" })).toBe("tram");
+    expect(stationKind({ railway: "station", station: "tram" })).toBe("tram");
+    expect(stationKind({ railway: "halt", tram: "yes" })).toBe("tram");
+    expect(stationKind({ railway: "station", tram: "yes", train: "yes" })).toBe("rail");
+    expect(stationKind({ railway: "station", train: "yes" })).toBe("rail");
+    expect(stationKind({ railway: "halt" })).toBe("rail");
+    expect(stationKind({ station: "funicular", railway: "station" })).toBe("other");
+    expect(stationKind({ amenity: "bus_station", bus: "yes" })).toBe("bus");
+    expect(stationKind({ amenity: "ferry_terminal", station: "ferry" })).toBe("ferry");
+    expect(stationKind({ aerialway: "station", railway: "station" })).toBe("aerial");
+  });
+
+  it("flags construction, disused, proposed and abandoned stations", () => {
+    expect(isInactiveStation({ railway: "construction", station: "subway", construction: "station" })).toBe(true);
+    expect(isInactiveStation({ railway: "station", station: "subway", disused: "yes" })).toBe(true);
+    expect(isInactiveStation({ railway: "proposed", station: "train" })).toBe(true);
+    expect(isInactiveStation({ railway: "station", station: "tram", proposed: "station" })).toBe(true);
+    expect(isInactiveStation({ railway: "station", station: "subway", subway: "yes" })).toBe(false);
+    expect(isInactiveStation({ railway: "tram_stop", tram: "yes", disused: "no" })).toBe(false);
+  });
+});
+
+describe("station normalization and deduplication", () => {
+  const KYIV = { lat: 50.402, lng: 30.558 };
+
+  it("keeps metro, rail and tram stations at the same interchange as distinct stations", () => {
+    const elements: OverpassElement[] = [
+      // Vydubychi-like interchange: metro station, rail halt ~80 m away, tram stop nearby.
+      el(1, 50.402093, 30.558446, { railway: "station", station: "subway", subway: "yes", name: "Видубичі", operator: "Київський метрополітен" }),
+      el(2, 50.402824, 30.55841, { railway: "halt", train: "yes", name: "Видубичі", operator: "Укрзалізниця" }),
+      el(3, 50.40194, 30.5586, { railway: "tram_stop", tram: "yes", name: "Видубичі", operator: "Київпастранс" }),
+    ];
+    const { stations } = normalizeStations(elements, KYIV, 5, false);
+    expect(stations).toHaveLength(3);
+    expect(stations.map((s) => s.kind).sort()).toEqual(["rail", "subway", "tram"]);
+    expect(stations.find((s) => s.kind === "subway")?.name).toBe("Видубичі");
+    expect(stations.find((s) => s.kind === "rail")?.name).toBe("Видубичі");
+    expect(stations.find((s) => s.kind === "tram")?.name).toBe("Видубичі");
+  });
+
+  it("does not let a train or funicular station swallow a nearby metro or tram stop", () => {
+    const elements: OverpassElement[] = [
+      el(10, 50.4477, 30.5229, { railway: "station", station: "funicular", name: "Lower station" }),
+      el(11, 50.4478, 30.5230, { railway: "station", station: "subway", subway: "yes", name: "Poshtova Ploshcha" }),
+      el(20, 50.44397, 30.44222, { railway: "station", station: "light_rail", light_rail: "yes", name: "Industrialna" }),
+      el(21, 50.4442, 30.4424, { railway: "station", train: "yes", name: "Vagonne Depo" }),
+      el(30, 50.48329, 30.57377, { railway: "station", station: "light_rail", name: "Raiduzhnyi" }),
+      el(31, 50.48331, 30.57377, { railway: "halt", train: "yes", name: "Raiduzhnyi" }),
+    ];
+    const { stations } = normalizeStations(elements, { lat: 50.46, lng: 30.5 }, 10, false);
+    expect(stations.filter((s) => s.kind === "subway").map((s) => s.name)).toEqual(["Poshtova Ploshcha"]);
+    expect(stations.filter((s) => s.kind === "tram").map((s) => s.name).sort()).toEqual(["Industrialna", "Raiduzhnyi"]);
+    expect(stations.filter((s) => s.kind === "rail").map((s) => s.name).sort()).toEqual(["Raiduzhnyi", "Vagonne Depo"]);
+    expect(stations.filter((s) => s.kind === "other").map((s) => s.name)).toEqual(["Lower station"]);
+  });
+
+  it("merges same-kind duplicates within 120 m and keeps distinct tram stops", () => {
+    const elements: OverpassElement[] = [
+      el(1, 50.45, 30.52, { railway: "tram_stop", tram: "yes" }), // unnamed
+      el(2, 50.45005, 30.52002, { railway: "tram_stop", tram: "yes", name: "Named stop" }), // 6 m away
+      el(3, 50.4525, 30.52, { railway: "tram_stop", tram: "yes", name: "Another stop" }), // ~278 m away
+    ];
+    const { stations } = normalizeStations(elements, { lat: 50.45, lng: 30.52 }, 5, false);
+    expect(stations).toHaveLength(2);
+    expect(stations.map((s) => s.name).sort()).toEqual(["Another stop", "Named stop"]);
+    expect(stations.every((s) => s.kind === "tram")).toBe(true);
+  });
+
+  it("drops stations that are under construction or only proposed", () => {
+    const elements: OverpassElement[] = [
+      el(1, 50.45, 30.52, { railway: "construction", station: "subway", construction: "station", name: "Lvivska Brama" }),
+      el(2, 50.4501, 30.5234, { railway: "station", station: "subway", subway: "yes", name: "Khreschatyk" }),
+      el(3, 50.451, 30.524, { railway: "proposed", station: "subway", proposed: "station", name: "Planned" }),
+      el(4, 50.452, 30.525, { railway: "tram_stop", tram: "yes", disused: "yes", name: "Old stop" }),
+    ];
+    const { stations } = normalizeStations(elements, { lat: 50.45, lng: 30.52 }, 5, false);
+    expect(stations.map((s) => s.name)).toEqual(["Khreschatyk"]);
+  });
+});
+
+describe("Overpass selectors", () => {
+  const bounds = { south: 50.2, west: 30.2, north: 50.6, east: 30.9 };
+
+  it("loads tram stops for the board", () => {
+    expect(stationQuery(bounds)).toContain('nwr["railway"="tram_stop"]');
+    expect(stationQuery(bounds)).toContain('nwr["railway"~"^(station|halt)$"]');
+    expect(stationQuery(bounds)).toContain('nwr["station"~"^(subway|light_rail|tram|train|monorail|ferry)$"]');
+  });
+
+  it("keeps tram stops out of the batched admin-hierarchy query to avoid timeouts", () => {
+    const admin = stationAdminQuery(bounds);
+    expect(admin).toContain("foreach.stations");
+    expect(admin).not.toContain("tram_stop");
+  });
+});

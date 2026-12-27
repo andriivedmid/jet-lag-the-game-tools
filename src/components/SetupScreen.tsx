@@ -1,0 +1,1151 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  ArrowRight,
+  Check,
+  ChevronRight,
+  Crosshair,
+  Dices,
+  Info,
+  LoaderCircle,
+  MapPin,
+  Navigation,
+  RefreshCw,
+  Search,
+  Sparkles,
+  Target,
+  Trophy,
+  Users,
+  Zap,
+} from "lucide-react";
+import { useGame } from "../store";
+import type { GameConfig, GameSize, LatLng, Mode, TransitKind, TransitStation, Units } from "../types";
+import { PLACE_PRESETS } from "../data/presets";
+import { TRANSIT_FILTERS, matchesTransitTypes, normalizeTransitTypes } from "../data/transit";
+import {
+  SIZE_META,
+  boundsFor,
+  formatClock,
+  formatCoord,
+  haversineMeters,
+  inCircle,
+} from "../lib/geo";
+import {
+  fetchCityBoundary,
+  fetchTransitStations,
+  fetchTransitStationsInBoundary,
+  nearestStation,
+  reverseGeocode,
+  searchPlaces,
+  stationEmoji,
+  type GeocodeResult,
+} from "../lib/external";
+import { boundaryBounds, padBounds, pointInBoundary, recommendGameSize, sqMiFromSqKm } from "../lib/boundary";
+import { MODE_META } from "../data/questions";
+import { baseDeckSummary } from "../data/cards";
+import SetupMap, { type SetupTarget } from "./SetupMap";
+import Logo from "./Logo";
+
+function initialConfig(prev: GameConfig | null): GameConfig {
+  if (prev) return { ...prev, transitTypes: normalizeTransitTypes(prev.transitTypes) };
+  const first = PLACE_PRESETS[0];
+  const center = { lat: first.lat, lng: first.lng, label: first.fullLabel };
+  const radiusKm = SIZE_META.small.defaultRadiusKm;
+  return {
+    mode: "expert",
+    size: "small",
+    units: "imperial",
+    center,
+    radiusKm,
+    seekerStart: { lat: center.lat, lng: center.lng },
+    hiderStart: { lat: center.lat, lng: center.lng },
+    hiderName: "Hider",
+    seekerName: "Seekers",
+    transitTypes: normalizeTransitTypes(undefined),
+  };
+}
+
+export default function SetupScreen() {
+  const prevConfig = useGame((s) => s.config);
+  const leaderboard = useGame((s) => s.leaderboard);
+  const newGame = useGame((s) => s.newGame);
+  const pushToast = useGame((s) => s.pushToast);
+
+  const [cfg, setCfg] = useState<GameConfig>(() => initialConfig(prevConfig));
+  const [autoAnswer, setAutoAnswer] = useState(true);
+  const [pickTarget, setPickTarget] = useState<SetupTarget>(null);
+  const [fitKey, setFitKey] = useState(() => `${cfg.center.lat.toFixed(3)},${cfg.center.lng.toFixed(3)}`);
+  const [query, setQuery] = useState("");
+  const [results, setResults] = useState<GeocodeResult[]>([]);
+  const [searching, setSearching] = useState(false);
+  const [searchErr, setSearchErr] = useState<string | null>(null);
+  const [locating, setLocating] = useState<"center" | "seeker" | "hider" | null>(null);
+  const searchSeq = useRef(0);
+
+  const [allStations, setAllStations] = useState<TransitStation[]>([]);
+  const [stationsStatus, setStationsStatus] = useState<"loading" | "ready" | "error">("loading");
+  const [stationsError, setStationsError] = useState<string | null>(null);
+  const [stationsTruncated, setStationsTruncated] = useState(false);
+  const [reloadTick, setReloadTick] = useState(0);
+  const [cityLoading, setCityLoading] = useState(false);
+  const loadSeq = useRef(0);
+  const citySeqRef = useRef(0);
+  const lastCenterKeyRef = useRef<string | null>(null);
+  const forceNextLoadRef = useRef(false);
+  const bootCityRef = useRef(!prevConfig);
+  const bootStartedRef = useRef(false);
+
+  const cityMode = !!cfg.boundary?.length;
+  const circleBounds = useMemo(() => boundsFor(cfg.center, cfg.radiusKm), [cfg.center, cfg.radiusKm]);
+  const bounds = cfg.boundaryBounds ?? circleBounds;
+  const stationsKey = cityMode
+    ? `city:${cfg.boundaryOsmId ?? "x"}:${cfg.boundary?.length ?? 0}`
+    : `circle:${cfg.center.lat.toFixed(5)},${cfg.center.lng.toFixed(5)},${cfg.radiusKm.toFixed(4)}`;
+  const deckSummary = useMemo(() => baseDeckSummary(cfg.mode), [cfg.mode]);
+  const sortedBoard = useMemo(() => [...leaderboard].sort((a, b) => b.totalSec - a.totalSec), [leaderboard]);
+  const presetMatch = cityMode ? PLACE_PRESETS.find((p) => p.osmId === cfg.boundaryOsmId) : undefined;
+  const activeTypes = useMemo(() => normalizeTransitTypes(cfg.transitTypes), [cfg.transitTypes]);
+  // Stations in play = loaded stations matching the selected transit types.
+  const stations = useMemo(
+    () => allStations.filter((s) => matchesTransitTypes(s.kind, activeTypes)),
+    [allStations, activeTypes],
+  );
+  const typeCounts = useMemo(() => {
+    const counts: Partial<Record<TransitKind, number>> = {};
+    for (const f of TRANSIT_FILTERS) counts[f.key] = allStations.filter((s) => matchesTransitTypes(s.kind, [f.key])).length;
+    return counts;
+  }, [allStations]);
+
+  const hiderStation = useMemo(() => (stations.length ? nearestStation(stations, cfg.hiderStart) : null), [stations, cfg.hiderStart]);
+  const hiderAligned = !!hiderStation && haversineMeters(hiderStation, cfg.hiderStart) <= 15;
+  const inPlayArea = (p: LatLng) => (cityMode ? pointInBoundary(cfg.boundary!, p) : inCircle(cfg.center, cfg.radiusKm, p));
+  const seekerInside = inPlayArea(cfg.seekerStart);
+  const stationsReady = stationsStatus === "ready" && stations.length > 0;
+  const canStart = stationsReady && hiderAligned && seekerInside;
+  // Automatic size for city boards: area band + station-count band (rulebook principles).
+  const autoInfo = useMemo(
+    () => (cityMode ? recommendGameSize(cfg.boundaryAreaSqMi ?? 0, stations.length) : null),
+    [cityMode, cfg.boundaryAreaSqMi, stations.length],
+  );
+  const autoMismatch = !!autoInfo && (cfg.size !== autoInfo.size || cfg.autoSize !== true);
+
+  function toggleTransitType(kind: TransitKind) {
+    setCfg((c) => {
+      const cur = normalizeTransitTypes(c.transitTypes);
+      const active = cur.includes(kind);
+      if (active && cur.length === 1) return c; // keep at least one type selected
+      const next = active ? cur.filter((k) => k !== kind) : [...cur, kind];
+      return { ...c, transitTypes: normalizeTransitTypes(next) };
+    });
+  }
+
+  function update(patch: Partial<GameConfig>) {
+    setCfg((c) => ({ ...c, ...patch }));
+  }
+
+  function bumpFit(center: LatLng) {
+    setFitKey(`${center.lat.toFixed(4)},${center.lng.toFixed(4)}:${Date.now()}`);
+  }
+
+  function clearCityFields(c: GameConfig): GameConfig {
+    return {
+      ...c,
+      boundary: undefined,
+      boundaryName: undefined,
+      boundaryOsmId: undefined,
+      boundaryBounds: undefined,
+      boundaryAreaSqMi: undefined,
+      autoSize: false,
+    };
+  }
+
+  function setLocation(center: LatLng & { label: string }) {
+    citySeqRef.current += 1; // cancel any in-flight city boundary fetch
+    setCityLoading(false);
+    setCfg((c) => ({
+      ...clearCityFields(c),
+      center,
+      // Leaving a city boundary for a point/circle adopts the default radius for the current size.
+      radiusKm: c.boundary?.length ? SIZE_META[c.size].defaultRadiusKm : c.radiusKm,
+      seekerStart: { lat: center.lat, lng: center.lng },
+      hiderStart: { lat: center.lat, lng: center.lng },
+    }));
+    setPickTarget(null);
+    bumpFit(center);
+  }
+
+  function chooseSize(size: GameSize) {
+    if (cityMode) return; // size is chosen automatically from the city boundary
+    setCfg((c) => {
+      const radiusKm = SIZE_META[size].defaultRadiusKm;
+      return {
+        ...c,
+        size,
+        autoSize: false,
+        radiusKm,
+        seekerStart: inCircle(c.center, radiusKm, c.seekerStart) ? c.seekerStart : { lat: c.center.lat, lng: c.center.lng },
+      };
+    });
+    setFitKey(`${cfg.center.lat.toFixed(4)},${cfg.center.lng.toFixed(4)},${size}`);
+  }
+
+  function changeRadius(radiusKm: number) {
+    if (cityMode) return;
+    const clamped = Math.min(120, Math.max(0.5, radiusKm));
+    setCfg((c) => ({
+      ...c,
+      radiusKm: clamped,
+      seekerStart: inCircle(c.center, clamped, c.seekerStart) ? c.seekerStart : { lat: c.center.lat, lng: c.center.lng },
+    }));
+  }
+
+  function switchToCircle() {
+    citySeqRef.current += 1;
+    setCityLoading(false);
+    setCfg((c) => {
+      const radiusKm = SIZE_META[c.size].defaultRadiusKm;
+      return {
+        ...clearCityFields(c),
+        radiusKm,
+        seekerStart: { lat: c.center.lat, lng: c.center.lng },
+        hiderStart: { lat: c.center.lat, lng: c.center.lng },
+      };
+    });
+    setPickTarget(null);
+    setFitKey(`${cfg.center.lat.toFixed(4)},${cfg.center.lng.toFixed(4)},circle:${Date.now()}`);
+  }
+
+  interface CityInput {
+    osmId: number;
+    extraOsmIds?: number[];
+    name: string;
+    fullLabel: string;
+    lat: number;
+    lng: number;
+  }
+
+  async function loadCity(input: CityInput) {
+    const seq = ++citySeqRef.current;
+    loadSeq.current += 1; // cancel any in-flight station load for the previous board
+    setCityLoading(true);
+    setStationsStatus("loading");
+    setStationsError(null);
+    setStationsTruncated(false);
+    setAllStations([]);
+    setPickTarget(null);
+    try {
+      const boundary = await fetchCityBoundary([input.osmId, ...(input.extraOsmIds ?? [])], { lat: input.lat, lng: input.lng });
+      if (seq !== citySeqRef.current) return;
+      const areaSqMi = sqMiFromSqKm(boundary.areaKm2);
+      const padded = padBounds(boundary.bounds, 0.035);
+      bootCityRef.current = false;
+      setCfg((c) => ({
+        ...c,
+        center: { lat: input.lat, lng: input.lng, label: input.fullLabel },
+        boundary: boundary.rings,
+        boundaryName: input.name,
+        boundaryOsmId: input.osmId,
+        boundaryBounds: padded,
+        boundaryAreaSqMi: areaSqMi,
+        autoSize: true,
+        hiderStart: { lat: input.lat, lng: input.lng },
+        seekerStart: { lat: input.lat, lng: input.lng },
+      }));
+      setFitKey(`city:${input.osmId}:${input.extraOsmIds?.length ?? 0}:${Date.now()}`);
+      setCityLoading(false);
+      setReloadTick((t) => t + 1);
+    } catch (err) {
+      if (seq !== citySeqRef.current) return;
+      const msg = err instanceof Error ? err.message : "Couldn't load the city boundary.";
+      const wasBooting = bootCityRef.current;
+      bootCityRef.current = false;
+      setCityLoading(false);
+      pushToast("error", `Couldn't load ${input.name}'s boundary`, `${msg} ${wasBooting ? "Using a circular board instead." : "Keeping the previous board."}`);
+      // Reload/restore stations for whatever board is currently in config.
+      setReloadTick((t) => t + 1);
+    }
+  }
+
+  function choosePreset(p: (typeof PLACE_PRESETS)[number]) {
+    setQuery("");
+    setResults([]);
+    void loadCity({ osmId: p.osmId, extraOsmIds: p.extraOsmIds, name: p.label, fullLabel: p.fullLabel, lat: p.lat, lng: p.lng });
+  }
+
+  function chooseSearchResult(r: GeocodeResult) {
+    setQuery("");
+    setResults([]);
+    if (r.isCityBoundary && r.osmId) {
+      void loadCity({ osmId: r.osmId, name: r.name || r.label.split(",")[0], fullLabel: r.label, lat: r.lat, lng: r.lng });
+    } else {
+      setLocation({ lat: r.lat, lng: r.lng, label: r.label });
+    }
+  }
+
+  // On a fresh visit, boot straight into the default city (Kyiv) with its boundary and auto size.
+  useEffect(() => {
+    if (!bootCityRef.current || bootStartedRef.current) return;
+    bootStartedRef.current = true;
+    const first = PLACE_PRESETS[0];
+    void loadCity({ osmId: first.osmId, name: first.label, fullLabel: first.fullLabel, lat: first.lat, lng: first.lng });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Load transit stations whenever the board (city boundary or circle) changes.
+  useEffect(() => {
+    if (bootCityRef.current) return;
+    const seq = ++loadSeq.current;
+    setStationsStatus("loading");
+    setStationsError(null);
+    setAllStations([]);
+    const force = forceNextLoadRef.current;
+    forceNextLoadRef.current = false;
+    const center = cfg.center;
+    const radiusKm = cfg.radiusKm;
+    const circleB = boundsFor(center, radiusKm);
+    const cityBoundary = cfg.boundary?.length ? cfg.boundary : undefined;
+    const polygonBounds = cityBoundary ? cfg.boundaryBounds ?? padBounds(boundaryBounds(cityBoundary), 0.035) : undefined;
+    const timer = setTimeout(async () => {
+      try {
+        const res = cityBoundary && polygonBounds
+          ? await fetchTransitStationsInBoundary(cityBoundary, polygonBounds, center, force)
+          : await fetchTransitStations(center, radiusKm, circleB, force);
+        if (seq !== loadSeq.current) return;
+        const list = res.stations;
+        setAllStations(list);
+        setStationsTruncated(res.truncated);
+        setStationsStatus("ready");
+        setCfg((c) => {
+          const cKey = `${c.center.lat.toFixed(5)},${c.center.lng.toFixed(5)}`;
+          const centerChanged = lastCenterKeyRef.current !== cKey;
+          lastCenterKeyRef.current = cKey;
+          const inside = c.boundary?.length ? pointInBoundary(c.boundary, c.seekerStart) : inCircle(c.center, c.radiusKm, c.seekerStart);
+          const seekerStart = centerChanged || !inside ? { lat: c.center.lat, lng: c.center.lng } : c.seekerStart;
+          return { ...c, seekerStart };
+        });
+      } catch (err) {
+        if (seq !== loadSeq.current) return;
+        setAllStations([]);
+        setStationsStatus("error");
+        setStationsError(err instanceof Error ? err.message : "Couldn't load transit stations from OpenStreetMap.");
+      }
+    }, 420);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stationsKey, reloadTick]);
+
+  // City boards pick their game size automatically from boundary area + station count.
+  // Wait until the station lookup settles so a temporary count of 0 never picks the size or
+  // triggers "not enough stations" warnings while the board is still loading.
+  useEffect(() => {
+    if (stationsStatus === "loading") return;
+    if (autoInfo && autoMismatch) {
+      setCfg((c) => ({ ...c, size: autoInfo.size, autoSize: true }));
+    }
+  }, [autoInfo, autoMismatch, stationsStatus]);
+
+  // When stations or enabled transit types change, make sure the hider sits on a station that is actually in play.
+  useEffect(() => {
+    if (stationsStatus !== "ready" || !stations.length) return;
+    setCfg((c) => {
+      const existing = stations.find((s) => haversineMeters(s, c.hiderStart) <= 15);
+      if (existing) return c;
+      const pick = stations[Math.floor(Math.random() * stations.length)];
+      return { ...c, hiderStart: { lat: pick.lat, lng: pick.lng } };
+    });
+  }, [stations, stationsStatus]);
+
+  function retryStations() {
+    forceNextLoadRef.current = true;
+    setReloadTick((t) => t + 1);
+  }
+
+  async function useMyLocation(target: "center" | "seeker" | "hider") {
+    if (!navigator.geolocation) {
+      pushToast("error", "Location unavailable", "This browser doesn't support geolocation. Search for a place or click the map instead.");
+      return;
+    }
+    if (target === "hider" && !stations.length) {
+      pushToast("error", "Stations still loading", "Wait for the transit stations to finish loading, or pick one on the map.");
+      return;
+    }
+    setLocating(target);
+    navigator.geolocation.getCurrentPosition(
+      async (pos) => {
+        const p = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+        try {
+          if (target === "center") {
+            const label = (await reverseGeocode(p)) || `My location (${formatCoord(p)})`;
+            setLocation({ ...p, label });
+            pushToast("success", "Board centred on you", label);
+          } else {
+            if (!inPlayArea(p)) {
+              pushToast("error", "You're outside the board", cityMode ? "Move or enlarge the playing area first, or pick inside the city boundary." : "Move or enlarge the circle first, or pick a spot inside it on the map.");
+            } else if (target === "seeker") {
+              update({ seekerStart: p });
+              pushToast("success", "Seeker start set to your location");
+            } else {
+              const st = nearestStation(stations, p);
+              if (!st) {
+                pushToast("error", "No station available");
+              } else {
+                update({ hiderStart: { lat: st.lat, lng: st.lng } });
+                const away = haversineMeters(st, p);
+                pushToast("success", `Hideout snapped to ${st.name}`, away > 30 ? `${Math.round(away)} m from your location.` : "You're right at the station.");
+              }
+            }
+          }
+        } finally {
+          setLocating(null);
+        }
+      },
+      (err) => {
+        setLocating(null);
+        pushToast(
+          "error",
+          "Couldn't get your location",
+          err.code === 1
+            ? "Permission was denied. You can still search, pick stations on the map, or use the presets."
+            : "No location fix. Search for a place or click the map instead.",
+        );
+      },
+      { enableHighAccuracy: true, timeout: 12000, maximumAge: 30000 },
+    );
+  }
+
+  // Place search (debounced)
+  useEffect(() => {
+    const q = query.trim();
+    if (q.length < 2) {
+      setResults([]);
+      setSearchErr(null);
+      setSearching(false);
+      return;
+    }
+    const seq = ++searchSeq.current;
+    setSearching(true);
+    setSearchErr(null);
+    const timer = setTimeout(async () => {
+      try {
+        const res = await searchPlaces(q);
+        if (seq !== searchSeq.current) return;
+        setResults(res);
+      } catch {
+        if (seq !== searchSeq.current) return;
+        setSearchErr("Place search is unavailable. Try a preset or click the map.");
+        setResults([]);
+      } finally {
+        if (seq === searchSeq.current) setSearching(false);
+      }
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [query]);
+
+  const handleMapClick = useCallback(
+    (p: LatLng) => {
+      if (pickTarget === "center" || (pickTarget === null && !cityMode)) {
+        const provisional = `Pinned spot · ${p.lat.toFixed(3)}, ${p.lng.toFixed(3)}`;
+        setLocation({ ...p, label: provisional });
+        reverseGeocode(p).then((label) => {
+          if (label)
+            setCfg((c) =>
+              Math.abs(c.center.lat - p.lat) < 1e-6 && Math.abs(c.center.lng - p.lng) < 1e-6 ? { ...c, center: { ...c.center, label } } : c,
+            );
+        });
+        return;
+      }
+      if (pickTarget === null) return; // city boundary mode: a stray map click should not replace the city
+      if (!inPlayArea(p)) {
+        pushToast("error", cityMode ? "Pick inside the city boundary" : "Pick inside the circle", cityMode ? "That spot is outside the selected city's boundary." : "That spot is outside the circular board.");
+        return;
+      }
+      if (pickTarget === "seeker") {
+        update({ seekerStart: p });
+      } else {
+        const st = nearestStation(stations, p);
+        if (!st) {
+          pushToast("error", "No stations loaded yet", "Wait for the transit stations to finish loading.");
+          return;
+        }
+        update({ hiderStart: { lat: st.lat, lng: st.lng } });
+      }
+      setPickTarget(null);
+    },
+    [pickTarget, cityMode, cfg, stations, pushToast],
+  );
+
+  const handleDrag = useCallback(
+    (target: "seeker" | "hider", p: LatLng): LatLng | null => {
+      if (target === "seeker") {
+        if (!inPlayArea(p)) {
+          pushToast("error", cityMode ? "Stay inside the city boundary" : "Stay inside the circle", cityMode ? "The seekers' start has to be inside the city boundary." : "The seekers' start has to be inside the circular board.");
+          return null;
+        }
+        update({ seekerStart: p });
+        setPickTarget(null);
+        return p;
+      }
+      const st = nearestStation(stations, p);
+      if (!st) {
+        pushToast("error", "No stations available", "Wait for transit stations to finish loading.");
+        return null;
+      }
+      const snapped = { lat: st.lat, lng: st.lng };
+      update({ hiderStart: snapped });
+      setPickTarget(null);
+      return snapped;
+    },
+    [cityMode, cfg, stations, pushToast],
+  );
+
+  function randomStationHideout() {
+    if (!stations.length) return;
+    const others = stations.length > 1 && hiderStation ? stations.filter((s) => s.id !== hiderStation.id) : stations;
+    const pick = others[Math.floor(Math.random() * others.length)];
+    update({ hiderStart: { lat: pick.lat, lng: pick.lng } });
+  }
+
+  function startGame() {
+    if (!canStart || !hiderStation) {
+      if (stationsStatus === "error") pushToast("error", "Transit stations unavailable", "Retry loading the stations before starting.");
+      else if (stationsStatus === "loading") pushToast("info", "Still finding stations", "Give the map data a moment to load.");
+      else if (!allStations.length)
+        pushToast(
+          "error",
+          cityMode ? "No transit stations inside the city boundary" : "No transit stations inside the circle",
+          cityMode ? "Pick another city, switch to a circular board, or retry loading." : "Move or enlarge the circle so it contains a station.",
+        );
+      else if (!stations.length)
+        pushToast(
+          "error",
+          "No stations of the selected transit types",
+          cityMode ? "Turn on more transit types above." : "Turn on more transit types above, or enlarge the circle.",
+        );
+      else if (!seekerInside)
+        pushToast(
+          "error",
+          cityMode ? "Seekers start outside the city boundary" : "Seekers start outside the circle",
+          cityMode ? "Place the seekers inside the selected city's boundary." : "Place the seekers inside the circular board.",
+        );
+      else pushToast("error", "Pick a valid hideout station");
+      return;
+    }
+    newGame(
+      {
+        ...cfg,
+        hiderStart: { lat: hiderStation.lat, lng: hiderStation.lng },
+        hiderName: cfg.hiderName.trim() || "Hider",
+        seekerName: cfg.seekerName.trim() || "Seekers",
+      },
+      autoAnswer,
+      stations,
+    );
+  }
+
+  const radiusDisplay = cfg.units === "metric" ? `${cfg.radiusKm < 10 ? cfg.radiusKm.toFixed(1) : Math.round(cfg.radiusKm)} km` : `${(cfg.radiusKm * 0.621371).toFixed(cfg.radiusKm < 10 ? 1 : 0)} mi`;
+  const modeMeta = MODE_META[cfg.mode];
+  const sizeMeta = SIZE_META[cfg.size];
+  const radiusSlider = Math.round((Math.log(cfg.radiusKm / 0.5) / Math.log(240)) * 1000);
+
+  return (
+    <div className="setup-shell">
+      <header className="landing-header">
+        <Logo />
+        <div className="landing-header-right">
+          <span className="live-dot" /> Fan-made companion
+          <a className="header-link" href="#how-it-works">
+            How it works
+          </a>
+        </div>
+      </header>
+
+      <div className="setup-grid">
+        <main className="setup-panel">
+          <div className="hero-block">
+            <div className="eyebrow">
+              <span className="eyebrow-tag">Hide + Seek</span>
+              <span>Board Chop · Standard &amp; Expert Mode</span>
+            </div>
+            <h1>
+              Ask questions.
+              <br />
+              Watch the map <span className="marker-underline">chop</span> itself.
+            </h1>
+            <p className="hero-sub">
+              A real-time Hide + Seek game board built around real transit stations. Ask from where you are, the app works out the truthful answer from the
+              hider&apos;s station, eliminates every impossible station, redraws the remaining hiding zones organically, and deals the hider&apos;s cards.
+            </p>
+          </div>
+
+          <section className="setup-section">
+            <div className="section-head">
+              <span className="step-num">01</span>
+              <div>
+                <h2>Choose the ruleset</h2>
+                <p>Two ways to play. Same board, very different pressure.</p>
+              </div>
+            </div>
+            <div className="mode-grid">
+              {(["standard", "expert"] as Mode[]).map((m) => {
+                const meta = MODE_META[m];
+                const active = cfg.mode === m;
+                return (
+                  <button
+                    type="button"
+                    key={m}
+                    className={`mode-card ${m} ${active ? "selected" : ""}`}
+                    onClick={() => update({ mode: m })}
+                    aria-pressed={active}
+                  >
+                    {m === "expert" && <span className="sticker">NEW · S20</span>}
+                    <span className="mode-radio">{active && <Check size={13} strokeWidth={3.5} />}</span>
+                    <span className="mode-kicker">{meta.kicker}</span>
+                    <span className="mode-name">{meta.name}</span>
+                    <span className="mode-blurb">{meta.blurb}</span>
+                    <span className="mode-points">
+                      {m === "standard" ? (
+                        <>
+                          <em>6 categories</em>
+                          <em>Classic hider deck</em>
+                          <em>Fixed rewards</em>
+                        </>
+                      ) : (
+                        <>
+                          <em>No Measuring / Tentacles</em>
+                          <em>Wrong guesses pay double</em>
+                          <em>Weather + starting Veto</em>
+                        </>
+                      )}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+
+          <section className="setup-section">
+            <div className="section-head">
+              <span className="step-num">02</span>
+              <div>
+                <h2>Pick the playing area</h2>
+                <p>Choose a city to play across its full boundary (size auto-selected), or search any point to drop a circular board.</p>
+              </div>
+            </div>
+
+            <div className="search-row">
+              <div className="search-box">
+                <Search size={17} />
+                <input
+                  type="text"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder="Search a city, neighborhood or landmark…"
+                  aria-label="Search for a board location"
+                />
+                {searching && <LoaderCircle size={16} className="spin" />}
+                {query && !searching && (
+                  <button type="button" className="clear-search" onClick={() => setQuery("")} aria-label="Clear search">
+                    ×
+                  </button>
+                )}
+              </div>
+              <button type="button" className="btn ghost gps-btn" onClick={() => useMyLocation("center")} disabled={locating !== null}>
+                {locating === "center" ? <LoaderCircle size={16} className="spin" /> : <Navigation size={16} />}
+                Use my location
+              </button>
+            </div>
+
+            {results.length > 0 && (
+              <div className="search-results">
+                {results.map((r, i) => (
+                  <button type="button" key={`${r.lat}-${r.lng}-${i}`} onClick={() => chooseSearchResult(r)}>
+                    <MapPin size={15} />
+                    <span>{r.label}</span>
+                    <span className={`result-tag ${r.isCityBoundary ? "city" : "point"}`}>
+                      {r.isCityBoundary ? (r.boundaryKind === "region" ? "Region boundary" : "City boundary") : "Drop circle"}
+                    </span>
+                    <ChevronRight size={15} />
+                  </button>
+                ))}
+              </div>
+            )}
+            {searchErr && <div className="inline-warn">{searchErr}</div>}
+
+            <div className="preset-row">
+              {PLACE_PRESETS.map((p) => (
+                <button
+                  type="button"
+                  key={p.id}
+                  className={`preset-chip ${presetMatch?.id === p.id ? "active" : ""}`}
+                  onClick={() => choosePreset(p)}
+                >
+                  <span>{p.emoji}</span>
+                  {p.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="board-summary">
+              <div className="board-pin">
+                <MapPin size={17} />
+              </div>
+              <div className="board-summary-text">
+                <strong>
+                  {cfg.center.label}
+                  {cityMode && <span className="board-mode-tag">City boundary</span>}
+                </strong>
+                <span>
+                  {formatCoord(cfg.center)} · {cityMode ? `${Math.round(cfg.boundaryAreaSqMi ?? 0).toLocaleString()} sq mi` : `${radiusDisplay} radius`}
+                </span>
+              </div>
+              {cityMode ? (
+                <button type="button" className="chip-btn" onClick={switchToCircle} title="Switch from the city boundary to a circular board">
+                  <Crosshair size={14} /> Use circle instead
+                </button>
+              ) : (
+                <button type="button" className={`chip-btn ${pickTarget === "center" ? "active" : ""}`} onClick={() => setPickTarget(pickTarget === "center" ? null : "center")}>
+                  <Crosshair size={14} /> Pick on map
+                </button>
+              )}
+            </div>
+
+            <div className="size-grid">
+              {(["small", "medium", "large"] as GameSize[]).map((sz) => {
+                const meta = SIZE_META[sz];
+                const active = cfg.size === sz;
+                return (
+                  <button
+                    type="button"
+                    key={sz}
+                    className={`size-card ${active ? "selected" : ""} ${cityMode ? "locked" : ""}`}
+                    onClick={() => chooseSize(sz)}
+                    aria-pressed={active}
+                    disabled={cityMode}
+                    title={cityMode ? "Size is selected automatically from the city boundary area and transit station count" : undefined}
+                  >
+                    <span className="size-top">
+                      <strong>{meta.name}</strong>
+                      {active && (cityMode ? <span className="auto-chip">AUTO</span> : <Check size={14} strokeWidth={3} />)}
+                    </span>
+                    <span className="size-desc">{meta.blurb}</span>
+                    <span className="size-meta">
+                      {meta.hidingMinutes} min hide · {meta.scale}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {cityMode && autoInfo && (
+              <div className="size-auto-banner">
+                <span className="size-auto-tag">AUTO SIZE</span>
+                <div>
+                  <strong>
+                    {stationsStatus === "loading"
+                      ? "Calculating auto size from the city boundary…"
+                      : `${SIZE_META[autoInfo.size].name} selected from the city boundary`}
+                  </strong>
+                  <span>
+                    {stationsStatus === "loading"
+                      ? `Area ${Math.round(autoInfo.areaSqMi).toLocaleString()} sq mi · counting stations inside the boundary…`
+                      : stationsStatus === "error"
+                        ? `Area ${Math.round(autoInfo.areaSqMi).toLocaleString()} sq mi boundary · station count unavailable — retry loading stations.`
+                        : `${Math.round(autoInfo.areaSqMi).toLocaleString()} sq mi boundary · ${autoInfo.stationCount} transit station${autoInfo.stationCount === 1 ? "" : "s"} in play. Rulebook guidance: Small 30–100 stations & 10–100 sq mi · Medium 100–500 & 100–1,000 · Large 500+ & 1,000+. Size takes the higher of the area and station bands.`}
+                  </span>
+                  {stationsStatus === "ready" &&
+                    autoInfo.notes.map((note) => (
+                      <span className="size-auto-note" key={note}>
+                        <AlertTriangle size={12} /> {note}
+                      </span>
+                    ))}
+                </div>
+              </div>
+            )}
+
+            {!cityMode ? (
+              <>
+                <div className="radius-row">
+                  <div className="radius-label">
+                    <span>Board radius</span>
+                    <strong>{radiusDisplay}</strong>
+                  </div>
+                  <div className="radius-slider-wrap">
+                    <input
+                      type="range"
+                      min={0}
+                      max={1000}
+                      value={radiusSlider}
+                      onChange={(e) => changeRadius(0.5 * Math.pow(240, Number(e.target.value) / 1000))}
+                      aria-label="Board radius"
+                    />
+                    <div className="radius-ticks">
+                      <span>0.5 km</span>
+                      <span>120 km</span>
+                    </div>
+                  </div>
+                  <div className="units-toggle" role="group" aria-label="Distance units">
+                    {(["imperial", "metric"] as Units[]).map((u) => (
+                      <button type="button" key={u} className={cfg.units === u ? "active" : ""} onClick={() => update({ units: u })}>
+                        {u === "imperial" ? "Miles" : "Km"}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <p className="field-note">
+                  The playable board is a circle with this radius, {formatCoord({ lat: bounds.north, lng: bounds.west })} to{" "}
+                  {formatCoord({ lat: bounds.south, lng: bounds.east })}. Only transit stations inside the circle can be hiding locations. Each station carries a{" "}
+                  {sizeMeta.zoneRadiusM >= 800 ? "½ mile (800 m)" : "¼ mile (400 m)"} hiding zone around it. Search for a city and pick a <strong>City boundary</strong> result to play
+                  across that whole city instead.
+                </p>
+              </>
+            ) : (
+              <p className="field-note">
+                The playable board is the OpenStreetMap boundary of <strong>{cfg.boundaryName ?? cfg.center.label}</strong> ({Math.round(cfg.boundaryAreaSqMi ?? 0).toLocaleString()} sq mi).
+                Every hiding station must lie inside this boundary, and questions only see stations inside it. Size is chosen automatically from the boundary area and the
+                number of stations of the transit types you selected. Pick another city or search result to change the playing area.
+              </p>
+            )}
+
+            <div className="transit-filter">
+              <div className="transit-filter-head">
+                <div>
+                  <strong>Transit types in play</strong>
+                  <span>Choose which kinds of transit can be hiding locations. Click a type to toggle it on or off.</span>
+                </div>
+                <em>
+                  {activeTypes.length} of {TRANSIT_FILTERS.length} on
+                </em>
+              </div>
+              <div className="transit-type-grid" role="group" aria-label="Transit types in play">
+                {TRANSIT_FILTERS.map((f) => {
+                  const active = activeTypes.includes(f.key);
+                  const count = typeCounts[f.key] ?? 0;
+                  const onlyOne = active && activeTypes.length === 1;
+                  return (
+                    <button
+                      type="button"
+                      key={f.key}
+                      className={`transit-type-chip ${active ? "active" : ""} ${count === 0 && stationsStatus !== "loading" ? "zero" : ""} ${active && count === 0 && stationsStatus !== "loading" ? "no-hits" : ""}`}
+                      aria-pressed={active}
+                      disabled={onlyOne}
+                      title={`${f.blurb}${onlyOne ? " — at least one transit type must stay selected" : ""}`}
+                      onClick={() => toggleTransitType(f.key)}
+                    >
+                      <span className="tt-icon">{f.emoji}</span>
+                      <span className="tt-text">
+                        <strong>{f.label}</strong>
+                        <span>{stationsStatus === "loading" ? "…" : stationsStatus === "error" ? "—" : `${count} station${count === 1 ? "" : "s"}`}</span>
+                      </span>
+                      <span className="tt-check">{active && <Check size={13} strokeWidth={3.5} />}</span>
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="transit-filter-note">
+                Trains = railway stations &amp; halts · Metro = subway stations · Trams = tram &amp; light-rail stops and stations · Buses = bus stations &amp; transit
+                centres (not every roadside stop) · Ferries = ferry terminals · Aerial &amp; other = cable cars, aerial tramways and other transit stations.
+              </p>
+            </div>
+
+            <div className={`station-status ${stationsStatus} ${stationsStatus === "ready" && !stations.length ? "empty" : ""}`}>
+              {stationsStatus === "loading" && (
+                <>
+                  <LoaderCircle size={16} className="spin" />
+                  <div>
+                    <strong>
+                      {cityLoading
+                        ? `Loading ${cfg.center.label.split(",")[0]} city boundary…`
+                        : cityMode
+                          ? `Finding transit stations inside ${cfg.boundaryName ?? "the city"}…`
+                          : "Finding transit stations inside the circle…"}
+                    </strong>
+                    <span>
+                      {cityLoading
+                        ? "Fetching the administrative boundary from OpenStreetMap, then auto-selecting the game size."
+                        : "Rail, metro, tram, bus and ferry stations from OpenStreetMap."}
+                    </span>
+                  </div>
+                </>
+              )}
+              {stationsStatus === "ready" && stations.length > 0 && (
+                <>
+                  <span className="station-status-emoji">🚉</span>
+                  <div>
+                    <strong>
+                      {stations.length} transit station{stations.length === 1 ? "" : "s"} in play
+                    </strong>
+                    <span>
+                      {allStations.length !== stations.length ? `Filtered from ${allStations.length} stations ${cityMode ? "inside the city boundary" : "in the circle"}. ` : ""}
+                      Possible hiding locations are the stations themselves. {stationsTruncated ? "Results were capped — nearest to the centre were kept." : "Yellow dots on the map are stations."}
+                    </span>
+                  </div>
+                </>
+              )}
+              {stationsStatus === "ready" && stations.length === 0 && allStations.length === 0 && (
+                <>
+                  <AlertTriangle size={16} />
+                  <div>
+                    <strong>{cityMode ? `No transit stations inside ${cfg.boundaryName ?? "this city"}` : "No transit stations inside this circle"}</strong>
+                    <span>
+                      {cityMode
+                        ? "This boundary has no rail, metro, tram, ferry or bus stations mapped in OpenStreetMap. Try a larger city or switch to a circular board."
+                        : "Enlarge the radius or move the circle over a town or city with rail, metro, tram, ferry or bus stations."}
+                    </span>
+                  </div>
+                </>
+              )}
+              {stationsStatus === "ready" && stations.length === 0 && allStations.length > 0 && (
+                <>
+                  <AlertTriangle size={16} />
+                  <div>
+                    <strong>No stations of the selected transit types</strong>
+                    <span>
+                      {cityMode ? "This city boundary" : "This circle"} has {allStations.length} station{allStations.length === 1 ? "" : "s"}, but none are{" "}
+                      {activeTypes.map((k) => TRANSIT_FILTERS.find((f) => f.key === k)?.label ?? k).join(" / ")}. Turn on more transit types above
+                      {cityMode ? "." : " or enlarge the circle."}
+                    </span>
+                  </div>
+                </>
+              )}
+              {stationsStatus === "error" && (
+                <>
+                  <AlertTriangle size={16} />
+                  <div>
+                    <strong>Couldn&apos;t load transit stations</strong>
+                    <span>{stationsError}</span>
+                  </div>
+                  <button type="button" className="mini-btn" onClick={retryStations}>
+                    <RefreshCw size={13} /> Retry
+                  </button>
+                </>
+              )}
+            </div>
+          </section>
+
+          <section className="setup-section">
+            <div className="section-head">
+              <span className="step-num">03</span>
+              <div>
+                <h2>Place the players</h2>
+                <p>
+                  Seekers start anywhere inside the {cityMode ? "city boundary" : "circle"}. The hider&apos;s hideout is a transit station — hand the device over for this
+                  bit.
+                </p>
+              </div>
+            </div>
+
+            <div className="people-grid">
+              <div className="person-card seeker">
+                <div className="person-head">
+                  <span className="person-icon">
+                    <Crosshair size={17} />
+                  </span>
+                  <div>
+                    <label htmlFor="seeker-name">Seekers start</label>
+                    <input id="seeker-name" value={cfg.seekerName} onChange={(e) => update({ seekerName: e.target.value })} maxLength={24} />
+                  </div>
+                </div>
+                <div className="person-coords">{formatCoord(cfg.seekerStart)}</div>
+                {!seekerInside && <div className="inline-warn">Outside the {cityMode ? "city boundary" : "circular board"}</div>}
+                <div className="person-actions">
+                  <button type="button" className={`mini-btn ${pickTarget === "seeker" ? "active" : ""}`} onClick={() => setPickTarget(pickTarget === "seeker" ? null : "seeker")}>
+                    <Target size={13} /> {cityMode ? "Pick inside boundary" : "Pick inside circle"}
+                  </button>
+                  <button type="button" className="mini-btn" onClick={() => useMyLocation("seeker")} disabled={locating !== null}>
+                    {locating === "seeker" ? <LoaderCircle size={13} className="spin" /> : <Navigation size={13} />} My location
+                  </button>
+                </div>
+              </div>
+
+              <div className="person-card hider">
+                <div className="person-head">
+                  <span className="person-icon">🫣</span>
+                  <div>
+                    <label htmlFor="hider-name">Hider hideout · station</label>
+                    <input id="hider-name" value={cfg.hiderName} onChange={(e) => update({ hiderName: e.target.value })} maxLength={24} />
+                  </div>
+                </div>
+                <div className="hider-station-line">
+                  {stationsStatus === "loading" ? (
+                    <>
+                      <LoaderCircle size={13} className="spin" /> {cityLoading ? "Loading city boundary…" : "Finding stations…"}
+                    </>
+                  ) : hiderStation && stationsReady ? (
+                    <>
+                      <span>{stationEmoji(hiderStation.kind)}</span>
+                      <strong>{hiderStation.name}</strong>
+                    </>
+                  ) : (
+                    "No station selected"
+                  )}
+                </div>
+                <div className="person-coords">{formatCoord(hiderAligned ? cfg.hiderStart : hiderStation ?? cfg.hiderStart)}</div>
+                <div className="person-actions">
+                  <button
+                    type="button"
+                    className={`mini-btn ${pickTarget === "hider" ? "active" : ""}`}
+                    onClick={() => setPickTarget(pickTarget === "hider" ? null : "hider")}
+                    disabled={!stationsReady}
+                  >
+                    <Target size={13} /> Pick station
+                  </button>
+                  <button type="button" className="mini-btn" onClick={() => useMyLocation("hider")} disabled={locating !== null || !stationsReady}>
+                    {locating === "hider" ? <LoaderCircle size={13} className="spin" /> : <Navigation size={13} />} My location
+                  </button>
+                  <button type="button" className="mini-btn icon-only" title="Random station" onClick={randomStationHideout} disabled={!stationsReady}>
+                    <Dices size={14} />
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <label className="answer-mode">
+              <input type="checkbox" checked={autoAnswer} onChange={(e) => setAutoAnswer(e.target.checked)} />
+              <span className="switch-ui" aria-hidden="true" />
+              <span>
+                <strong>Instant answers</strong>
+                <em>Best for solo play: questions auto-answer from the hider&apos;s station, chop the stations and deal cards straight away. Turn off for pass-and-play with Veto / Randomize.</em>
+              </span>
+            </label>
+          </section>
+
+          <div className="start-cta">
+            <button type="button" className="btn primary big" onClick={startGame} disabled={!canStart}>
+              {stationsStatus === "loading" ? (
+                <>
+                  <LoaderCircle size={18} className="spin" /> {cityMode || cityLoading ? "Loading city & stations…" : "Finding stations…"}
+                </>
+              ) : (
+                <>
+                  Start {modeMeta.name} round <ArrowRight size={19} />
+                </>
+              )}
+            </button>
+            <div className="cta-meta">
+              <span>
+                <Zap size={14} /> {sizeMeta.name} {cityMode ? "city boundary · auto" : "circle"}
+              </span>
+              <span>
+                <Users size={14} /> {cfg.seekerName || "Seekers"} vs {cfg.hiderName || "Hider"}
+              </span>
+              <span>
+                🚉 {stationsReady ? `${stations.length} stations` : "— stations"}
+              </span>
+              <span>
+                <Sparkles size={14} /> {deckSummary.total}-card {cfg.mode === "expert" ? "Expert" : "hider"} deck
+              </span>
+            </div>
+          </div>
+
+          <section className="how-section" id="how-it-works">
+            <h2>How a question works</h2>
+            <div className="how-grid">
+              <div className="how-card">
+                <span className="how-ico coral">📡</span>
+                <strong>1 · Ask from where you are</strong>
+                <p>The seekers&apos; marker is their real position. Pick a question — Radar, Thermometer, Matching, Weather and more.</p>
+              </div>
+              <div className="how-card">
+                <span className="how-ico lime">✂️</span>
+                <strong>2 · The stations chop away</strong>
+                <p>The app checks the hider&apos;s true station, gives the honest answer and removes every transit station that can&apos;t match it. Remaining hiding zones are redrawn organically.</p>
+              </div>
+              <div className="how-card">
+                <span className="how-ico sky">🃏</span>
+                <strong>3 · The hider draws cards</strong>
+                <p>Yes answers pay less in Expert Mode. No answers pay double. The hider picks cards to keep (or keeps none!), then plays Curses and power-ups.</p>
+              </div>
+            </div>
+            <p className="fine-print">
+              <Info size={13} /> Fan-made, unofficial companion for Jet Lag: The Game&apos;s Hide + Seek. Not affiliated with Jet Lag, Nebula or Wendover
+              Productions. Map data © OpenStreetMap contributors, geocoding by Photon, live weather by Open-Meteo. Transit stations, administrative divisions,
+              countries and major place categories are solved automatically from OpenStreetMap. Photos and the remaining non-administrative field categories
+              (e.g. coastline, landmass, ecoregion) rely on the hider&apos;s on-the-ground answer. Expert Mode deck uses the published Expert rules with a
+              community-reconstructed 50-card list.
+            </p>
+          </section>
+
+          {sortedBoard.length > 0 && (
+            <section className="setup-section leaderboard-section">
+              <div className="section-head">
+                <span className="step-num trophy">
+                  <Trophy size={15} />
+                </span>
+                <div>
+                  <h2>Hall of hiding</h2>
+                  <p>Every finished round is saved on this device. Longest single hide wins.</p>
+                </div>
+              </div>
+              <div className="leaderboard">
+                {sortedBoard.slice(0, 8).map((r, i) => (
+                  <div className={`leader-row ${i === 0 ? "top" : ""}`} key={r.id}>
+                    <span className="leader-rank">{i === 0 ? "🥇" : i === 1 ? "🥈" : i === 2 ? "🥉" : `#${i + 1}`}</span>
+                    <div className="leader-name">
+                      <strong>{r.hiderName}</strong>
+                      <span>
+                        {r.mode === "expert" ? "Expert" : "Standard"} · {SIZE_META[r.size].name} · {r.placeLabel.split(",")[0]}
+                      </span>
+                    </div>
+                    <div className="leader-time">
+                      <strong>{formatClock(r.totalSec)}</strong>
+                      <span>+{r.curseBonusMin + r.cardBonusMin} min bonus</span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
+        </main>
+
+        <aside className="setup-map-panel">
+          <SetupMap
+            center={cfg.center}
+            radiusKm={cfg.radiusKm}
+            boundary={cfg.boundary}
+            boardBounds={cfg.boundaryBounds}
+            boardLabel={cityMode ? `${cfg.boundaryName ?? cfg.center.label.split(",")[0]} boundary · ${Math.round(cfg.boundaryAreaSqMi ?? 0).toLocaleString()} sq mi` : undefined}
+            seeker={cfg.seekerStart}
+            hider={hiderAligned ? cfg.hiderStart : hiderStation ? { lat: hiderStation.lat, lng: hiderStation.lng } : cfg.hiderStart}
+            units={cfg.units}
+            stations={stations}
+            stationsLoading={stationsStatus === "loading"}
+            pickTarget={pickTarget}
+            fitKey={fitKey}
+            onMapClick={handleMapClick}
+            onDrag={handleDrag}
+          />
+          <div className="map-floating-card">
+            <div className="floating-card-top">
+              <span className={`mode-badge ${cfg.mode}`}>{cfg.mode === "expert" ? "EXPERT MODE" : "STANDARD"}</span>
+              <span className="chip on-map">{sizeMeta.name} game{cityMode && autoInfo ? " · AUTO" : ""}</span>
+            </div>
+            <strong>
+              {cityMode
+                ? `${sizeMeta.name} · ${cfg.boundaryName ?? "City"} boundary`
+                : `${sizeMeta.name} · ${radiusDisplay} radius`}
+            </strong>
+            <p>
+              {cityMode
+                ? `${Math.round(cfg.boundaryAreaSqMi ?? 0).toLocaleString()} sq mi city boundary · ${stations.length} station${stations.length === 1 ? "" : "s"} in play`
+                : modeMeta.blurb}
+            </p>
+            <div className="floating-stats">
+              <div>
+                <span>Stations</span>
+                <strong>{stationsReady ? stations.length : stationsStatus === "loading" ? "…" : "0"}</strong>
+              </div>
+              <div>
+                <span>Hiding zone</span>
+                <strong>{sizeMeta.zoneRadiusM >= 800 ? "800 m" : "400 m"}</strong>
+              </div>
+              <div>
+                <span>Deck</span>
+                <strong>{deckSummary.total} cards</strong>
+              </div>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </div>
+  );
+}

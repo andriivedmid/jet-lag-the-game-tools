@@ -1,0 +1,122 @@
+import { useState } from "react";
+import {
+  Eye,
+  Home,
+  Pause,
+  Play,
+  Sparkles,
+  Crosshair,
+  Zap,
+  ChevronDown,
+} from "lucide-react";
+import { getElapsedSec, useGame } from "../store";
+import { formatClock } from "../lib/geo";
+import { SIZE_META } from "../lib/geo";
+import { useTick } from "../hooks";
+import Logo from "./Logo";
+
+export default function GameHeader() {
+  const config = useGame((s) => s.config)!;
+  const role = useGame((s) => s.role);
+  const phase = useGame((s) => s.phase);
+  const autoAnswer = useGame((s) => s.autoAnswer);
+  const clockRunning = useGame((s) => s.clockRunning);
+  const elapsedSec = useGame((s) => s.elapsedSec);
+  const clockStartedAt = useGame((s) => s.clockStartedAt);
+  const setRole = useGame((s) => s.setRole);
+  const setAutoAnswer = useGame((s) => s.setAutoAnswer);
+  const pauseClock = useGame((s) => s.pauseClock);
+  const resumeClock = useGame((s) => s.resumeClock);
+  const resetToSetup = useGame((s) => s.resetToSetup);
+  useTick(500);
+  const [menuOpen, setMenuOpen] = useState(false);
+
+  const now = getElapsedSec({ elapsedSec, clockRunning, clockStartedAt });
+  const isPaused = !clockRunning || phase !== "seeking";
+  const place = config.center.label.split(",")[0];
+
+  const leave = () => {
+    setMenuOpen(false);
+    if (window.confirm("Leave this round and go back to setup? The current round won't be saved to the leaderboard.")) {
+      resetToSetup();
+    }
+  };
+
+  return (
+    <header className="game-header">
+      <div className="gh-left">
+        <Logo compact />
+        <div className="gh-round">
+          <span className={`gh-mode-pill ${config.mode}`}>
+            {config.mode === "expert" && <Zap size={11} />}
+            {config.mode === "expert" ? "EXPERT" : "STANDARD"}
+          </span>
+          <div className="gh-round-text">
+            <strong>{place}</strong>
+            <span>
+              {SIZE_META[config.size].name} game · Round {useGame.getState().roundNumber}
+            </span>
+          </div>
+        </div>
+      </div>
+
+      <div className="gh-center">
+        <button
+          type="button"
+          className={`clock-toggle ${clockRunning && phase === "seeking" ? "running" : ""}`}
+          onClick={() => (clockRunning ? pauseClock() : resumeClock())}
+          disabled={phase !== "seeking"}
+          title={phase === "moving" ? "Clock paused during Move" : clockRunning ? "Pause clock" : "Resume clock"}
+          aria-label={clockRunning ? "Pause round clock" : "Resume round clock"}
+        >
+          {phase === "moving" ? <Pause size={15} /> : clockRunning ? <Pause size={15} /> : <Play size={15} />}
+        </button>
+        <div className="clock-readout">
+          <span className="clock-label">
+            {phase === "moving" ? "CLOCK PAUSED · MOVE IN PROGRESS" : phase === "ended" ? "ROUND ENDED" : clockRunning ? "ROUND CLOCK" : "CLOCK PAUSED"}
+          </span>
+          <strong className="mono">{formatClock(now)}</strong>
+        </div>
+      </div>
+
+      <div className="gh-right">
+        <button
+          type="button"
+          className={`instant-toggle ${autoAnswer ? "on" : ""}`}
+          onClick={() => setAutoAnswer(!autoAnswer)}
+          title={autoAnswer ? "Instant answers on: questions auto-answer from the hider's spot" : "Instant answers off: pass & play with Veto / Randomize"}
+        >
+          <Sparkles size={14} />
+          <span className="instant-label">Instant answers</span>
+          <span className="switch-ui small" aria-hidden="true" />
+        </button>
+
+        <div className="role-switch" role="group" aria-label="Switch view">
+          <button type="button" className={role === "seeker" ? "active seeker" : ""} onClick={() => setRole("seeker")}>
+            <Crosshair size={15} /> <span>Seeker</span>
+          </button>
+          <button type="button" className={role === "hider" ? "active hider" : ""} onClick={() => setRole("hider")}>
+            <Eye size={15} /> <span>Hider</span>
+          </button>
+        </div>
+      </div>
+
+      <div className="gh-menu-wrap">
+        <button type="button" className="gh-menu-btn" onClick={() => setMenuOpen((o) => !o)} aria-label="Round menu" aria-expanded={menuOpen}>
+          <ChevronDown size={17} />
+        </button>
+        {menuOpen && (
+          <>
+            <button type="button" className="gh-menu-backdrop" aria-label="Close menu" onClick={() => setMenuOpen(false)} />
+            <div className="gh-menu">
+              <button type="button" onClick={leave}>
+                <Home size={15} /> Back to setup
+              </button>
+              <p>Current round is saved automatically in this browser, but leaving abandons the run.</p>
+            </div>
+          </>
+        )}
+      </div>
+    </header>
+  );
+}

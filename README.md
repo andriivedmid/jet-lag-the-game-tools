@@ -1,0 +1,150 @@
+# Hide + Seek · Board Chop
+
+A fan-made, single-page web app for playing **Jet Lag: The Game – Hide + Seek** at home. The game board is a **city boundary** or a **circle of real transit stations**. Ask questions from where you really are (or a custom location), and the app works out the truthful answer from the hider's station, eliminates every station that can't match it, redraws the remaining hiding zones **organically**, and deals the hider's cards — in both **Standard** and **Expert Mode** (the Season 20 ruleset).
+
+> Unofficial companion. Not affiliated with Jet Lag: The Game, Nebula, or Wendover Productions.
+
+## Quick start
+
+```bash
+npm install
+npm run dev      # open the printed local address (default http://localhost:5173)
+```
+
+```bash
+npm run build    # type-check + production bundle in dist/
+npm run preview  # serve the production build
+npm test         # unit tests (Vitest)
+```
+
+The app is fully client-side. Game state is saved in `localStorage`, so a refresh mid-round keeps the board, hand, clock and stations.
+
+## How the board works
+
+- **City-boundary boards with automatic size.** Pick a preset or search for a city and the app loads that city's real administrative boundary (polygon, including enclaves/holes) from OpenStreetMap as the playable board. The game size is then selected automatically using the rulebook's station/area guidance:
+  - **Small:** 30–100 stations · 10–100 sq mi
+  - **Medium:** 100–500 stations · 100–1,000 sq mi
+  - **Large:** 500+ stations · 1,000+ sq mi
+
+  Area and station-count bands are computed independently and the **higher** band wins (so a compact city with a dense metro can be Medium or Large, and a sprawling low-density region can be Large). Station count uses the transit types currently enabled, so toggling types off/on re-selects the size live. Setup shows an `AUTO SIZE` banner with the boundary area, station count and any guidance warnings (e.g. fewer than 30 stations or under 10 sq mi); the three size cards are locked while a city boundary is active. If a boundary cannot be loaded, the app falls back to a circular board and explains what happened. Search results are tagged **City boundary** / **Region boundary** or **Drop circle** so you know what clicking will load before you click.
+- **Circular game board.** For any non-city search result, GPS position or map click, the playable area is a circle with a chosen centre and radius (0.5–120 km). Default radius: 2.5 km (Small), 10 km (Medium), 35 km (Large). Use **Use circle instead** to switch an active city boundary back to a circle centred on the city. In city-boundary mode a stray map click does not replace the city; use **Pick inside boundary** for the seekers or hider instead.
+- **Possible hiding locations are real transit stations**, not tiles or arbitrary points. The app loads rail, metro, light-rail, tram, ferry and bus stations from OpenStreetMap inside the boundary (or circle).
+  - **Hider:** your hideout is a station. Click a yellow station dot, drag the pin, hit a search/preset, or use GPS to snap to the nearest station. The hideout's **hiding zone** is a circle around that station: 400 m (¼ mi) for Small/Medium, 800 m (½ mi) for Large.
+  - **Seekers:** your marker is your real position (drag, click the map, or use GPS). In city-boundary mode both players must start inside the boundary.
+  - **Setup:** use current location, search any city/address/landmark (Photon), pick a city preset (Kyiv is the default and top option, followed by Larger Boston Area, New York, Providence, Paris and Tokyo), or click/drag directly on the map to drop/move a circle. Presets store explicit OSM relation IDs: Kyiv `421866`, New York City `175905`, Providence `191210`, Paris `7444`, Tokyo `1543125`. **Larger Boston Area** is a multi-municipality board: Boston `2315704` unioned with Cambridge `1933745`, Somerville `1933746`, Brookline `2306361`, Newton `1942017`, Quincy `2387397`, Braintree `2388233`, Milton `2315739`, Revere `2362362`, Malden `1842140` and Medford `1931997` so every MBTA subway and light-rail station is inside the boundary. Multiple OSM relations are supported generally by `fetchCityBoundary` / `combineBoundaries`.
+  - **Boundary cleanup:** remote islands/exclaves far from the primary polygon are trimmed using a distance/area heuristic (max of 35 km or 2.5× the main ring's equivalent radius; tiny slivers under 0.5% of the main area are dropped), so far-flung territories like the Farallon Islands or Ogasawara do not distort the board. Enclaves (inner rings) stay as holes.
+- **Choose the transit types in play.** Setup shows a toggle for each type with live counts:
+  - **Trains** — railway stations & halts
+  - **Metro** — subway / underground stations
+  - **Trams** — tram & light-rail stops and stations (`railway=tram_stop`, `station=tram`, `station=light_rail`, plus tram/light-rail tags on halts and stations)
+  - **Buses** — bus stations & transit centres (not every roadside bus stop)
+  - **Ferries** — ferry terminals
+  - **Aerial & other** — aerial tramways, cable cars and other public-transport stations
+
+  All types are on by default. Toggle any off to exclude those stations from the board entirely: they disappear from the map, hider snapping, candidate lists and organic zones. The hider is automatically moved to a station of an enabled type if their current station is toggled off. At least one type must stay on. Types with zero stations on the board show `0 stations`; if no selected type has a station, setup explains why and disables Start until you enable more types or enlarge the circle (or pick another city). With a city boundary active, toggling types also recalculates the automatic game size.
+- **Organic chopping, no tiles.** The map draws the **union of hiding-zone circles around every station that is still possible**, clipped to the board (circle or city-boundary polygon, honoring holes).
+  - For **city-boundary boards** the playable boundary stays lightly tinted; eliminated stations' zones are shown as dark hatched chopped blobs and the still-possible zones are drawn in lime with an ink outline. This reads clearly at city scale where each 400 m zone is small relative to the city.
+  - For **circular boards** the union shape smooths organically using contour extraction + Chaikin smoothing on a high-resolution field, rendered as a smooth overlay with a dark hatched “chopped” region and ink outlines.
+  - Every live station is also shown as a gold dot with a hover tooltip.
+  - **Seeker view vs hider view:** the seeker map keeps the board clean — just the outlined circle/city boundary and live station dots — and does **not** draw the zone highlights, shaded/chopped areas or zone legend until the round ends (endgame) or the hider view is used. Hiders always see the full organic zone overlay.
+  - Stats show stations still possible (`10 of 17 · 59%`); zone coverage (what percentage of the board is covered by possible zones) is shown whenever the zone overlay is visible, alongside boundary area on city boards.
+- **Station guard.** The hider's actual station is never eliminated by a truthful answer.
+
+## Questions & automatic chopping
+
+The seeker panel presents the full official question menu for the chosen mode and game size. Each answer is computed from the hider's real station, then every incompatible station is removed and the organic zones are redrawn.
+
+| Category | Standard | Expert Mode | Auto-solved? |
+| --- | --- | --- | --- |
+| **Radar** | ¼ mi → 100 mi + choose any distance | ¼ mi; small/medium: ½, 1, 3, 5 mi; large: 5, 10, 25, 50 mi | ✅ exact distance check |
+| **Thermometer** | ½, 3, 10, 50 mi (by size) | small: 2, 5 mi; medium: 5, 10 mi; large: 25, 50 mi | ✅ travel distance enforced from the last question spot, then hotter/colder half-plane |
+| **Matching — POIs** | airport, mountain, park, amusement park, zoo, aquarium, golf, museum, cinema, hospital, library, consulate | airport, park, cinema, zoo-or-aquarium, golf, museum, hospital, library + major city | ✅ nearest-feature identity from OpenStreetMap |
+| **Matching — Administrative & settlements** | 1st–4th admin. division | 1st–4th admin. division, **Foreign country**, **Major city** | ✅ administrative divisions and country are looked up via OpenStreetMap boundaries (see below); major city uses `place=city` with population ≥ 1M nearest-feature logic |
+| **Matching — coordinates** | — | Degree of latitude, degree of longitude | ✅ integer degree band |
+| **Matching — other** | transit line, station name length, street/path, landmass | transit line, landmass, elevation band, terrestrial ecoregion, major body of water | ❌ **Field check** (hider verifies on the ground; no auto-chop) |
+| **Measuring** | 14 POI categories + commercial airport | — (removed in Expert) | ✅ POIs auto; high-speed rail, borders, sea level, body of water, coastline are **Field check** |
+| **Tentacles** | Medium+: 1 mi museums/libraries/cinemas/hospitals; Large: 15 mi zoos/aquariums/amusement parks (+ metro lines field check) | — (removed in Expert) | ✅ POI tentacles auto; metro lines field check |
+| **Weather** | — | temperature, humidity, wind speed, chance of rain, air quality | ✅ live Open-Meteo readings sampled across the board, compared to the seekers' reading |
+| **Photo** | 6 / 14 / 18 prompts by size | 10 / 16 / 20 prompts by size | ❌ by design — hider confirms photo sent or couldn't answer, then draws cards |
+
+### Administrative divisions & country — how they work
+
+- The app asks Overpass for the full administrative hierarchy of every station on the board in one batched query (`is_in` + `convert`), and for the seekers' point separately.
+- Hierarchy entries include `admin_level` and name (e.g. United States → California → San Francisco).
+- **Foreign country** matches `admin_level=2` (country).
+- **1st–4th administrative division** uses one division per distinct OSM `admin_level` above country, in ascending order:
+  - 1st = lowest level above country (e.g. state/region, level 4)
+  - 2nd = next distinct level (e.g. county or city-county, level 6)
+  - 3rd = next (e.g. city/borough, level 8)
+  - 4th = next (e.g. ward/neighbourhood, level 10)
+  - If a point lies in overlapping same-level areas (e.g. consolidated city + county), a deterministic canonical one is chosen (shortest name) so ranks stay stable.
+  - If a division does not exist for that point, it's “none mapped”. A station in a different county/city/country than the seekers is eliminated on a No / kept on a Yes; stations whose hierarchy couldn't be fetched are never eliminated.
+- This is cached per board, so only the first administrative question waits for the Overpass lookup (~10–20 s); later admin questions are instant.
+
+### Other rules
+
+- **Repeat pricing (Standard):** asking the same question again pays the full reward once per repeat (2nd ask = twice, 3rd = three times, queued as separate reward draws).
+- **No-repeat cycle (Expert):** a question cannot be repeated until every question in its category (for that game size) has been asked; the cycle then resets. Vetoed and randomized originals do not count.
+- **Field checks** are clearly labelled; the hider answers truthfully on the ground and still draws cards, but the stations aren't auto-chopped.
+
+## Expert Mode vs Standard
+
+Based on the Season 20 rules and the published Expert Mode expansion:
+
+- **Expert:** no Measuring or Tentacles; reduced Radar/Thermometer ranges; Weather added.
+- **Negative answers pay double:** Radar, Matching and Thermometer give the hider **draw 2, keep 1** on a positive answer and **draw 4, keep 2** on a negative answer.
+- Weather pays draw 2, keep 1. Photo pays draw 1, keep 1 (draw 2, keep 1 if the hider can't answer).
+- The hider starts each round with a **Veto** in hand.
+- **50-card Expert deck:** 21 time bonuses, 18 power-ups, 11 curses — including the published **Curse of the Pocketwatch** and **Curse of the Sandman**, plus a community reconstruction of the remaining Expert slots (the official 50-card list is not public).
+- **Standard deck:** the complete 100-card home-game deck — 55 time bonuses, 21 power-ups, 24 curses.
+
+## Hider cards
+
+- Every answered question deals reward cards. The hider sees them face-up and may keep **any number up to the keep limit — including zero**. With the Pocketwatch, any number of time bonuses count as one kept card.
+- Hand limit is enforced; over-limit hiders must discard before asking again, and keeping more than fits is blocked. Unwanted cards can be discarded via the bin icon or the card dialog.
+- **Time bonuses** count only if still in hand at the end of the round.
+- **Power-ups:** Veto (played from a pending question), Randomize, Discard 1 Draw 2, Discard 2 Draw 3, Draw 1 / Expand Hand by 1, Duplicate, Move.
+- **Curses (Standard):** all 24 home-game curses with casting costs, blocking, dice rolls, timed durations, bonus conditions, category bans, rerolls, and extra-draw effects.
+- **Expert curses:** Pocketwatch, Sandman, and the shared curses in the Expert deck.
+- **Move:** pauses the clock, discards the hand, lets the hider pick a **different** station, resets all stations to possible, and resumes the clock.
+- **End of round:** clock + banked curse bonuses + time bonuses still in hand (an unused Duplicate copies the highest time bonus). Results go to the persistent leaderboard.
+
+## Two play styles
+
+- **Instant answers ON (default):** solo-friendly. Asking auto-answers from the hider's station, eliminates stations, redraws the zones, deals cards and switches to the hider draw picker, then returns to the seeker.
+- **Instant answers OFF (pass-and-play):** the question waits for the hider. They can **Veto**, **Randomize** or answer truthfully; switch views any time with the header toggle.
+
+## Data sources & resilience
+
+- Base map: OpenStreetMap standard tiles.
+- City boundaries: Overpass API relation geometry (`rel(id); out geom;`), stitched client-side into polygons with holes, simplified and measured in `src/lib/boundary.ts`. Boundaries are cached per OSM relation ID.
+- Transit stations: Overpass API. The app loads all station types (including tram stops, `railway=tram_stop`) inside the circle, or inside + within 400 m of the boundary for city boards, then filters them locally by the selected transit types. Queries race across several public mirrors (`overpass.private.coffee`, `maps.vk.com`, `maps.mail.ru`, `overpass.kumi.systems`, `overpass-api.de`); each lookup is cached per board/mode.
+  - **Classification & interchanges:** each stop is classified by its explicit OSM tags (metro, tram/light-rail, train, bus, ferry, aerial/other; funiculars count as other). Stations under construction, disused, proposed or abandoned are skipped. Duplicate candidates are only merged within the **same mode** (within 120 m), so a metro station, tram stop and railway halt at one interchange all survive as separate stations (for example Vydubychi in Kyiv appears under Metro, as well as rail/tram where mapped), instead of one mode swallowing another. Unnamed duplicates of the same mode are collapsed.
+  - **Admin data for tram stops:** the batched administrative query excludes tram stops because running `is_in` on hundreds of tram stops times out on public Overpass mirrors. Tram stops inherit the administrative hierarchy of the nearest station that has one (within 1.5 km), so admin questions still work on tram-heavy boards.
+- Geocoding/reverse geocoding: Photon (`photon.komoot.io`). Search results include OSM metadata so city/town/municipality/province/state relations can be offered as boundary boards while ordinary places drop a circle.
+- Live weather: Open-Meteo forecast + air-quality APIs (no key required).
+- If a lookup fails, the affected UI shows an inline error with a Retry button instead of failing silently. If a city boundary cannot be loaded on first visit, the app falls back to a circular board and explains what happened; if boundary loading fails later, the previous board is kept. If no transit stations are found on the board, pick another city, enlarge/move the circle, or retry.
+
+## Notes & limits
+
+- All game data (including the hider's secret station) stays in this browser's `localStorage`.
+- Real Hide + Seek still relies on players following tabletop rules: hiders answer photos and remaining field-check questions honestly, confirm manual curse costs, and respect transit/hiding-zone rules. Questions are computed from the station coordinate.
+- The app is single-device (pass-and-play), not a networked multiplayer server.
+- GPS and live data need network access (and HTTPS/`localhost` for GPS).
+- Photos cannot be auto-chopped or generated; the hider confirms sending one or says they can't answer.
+
+## Tech stack
+
+React 19 · TypeScript · Vite · Zustand (persisted store) · Leaflet (OpenStreetMap) · Lucide icons · Vitest.
+
+Key files:
+
+- `src/data/questions.ts`, `src/data/distances.ts` — question catalog for both modes and all sizes.
+- `src/data/cards.ts` — decks, card text, casting costs.
+- `src/lib/solver.ts` — truthful-answer engine and station keep-predicates (incl. administrative matching).
+- `src/lib/boundary.ts` — OSM relation way stitching, polygon/hole assembly, remote-ring filtering, point-in-boundary, area, rulebook auto-size recommendation.
+- `src/lib/external.ts` — Overpass mirrors, city-boundary geometry fetch, transit stations (circle and boundary), administrative hierarchies, POI/weather integrations.
+- `src/lib/organic.ts` — marching-squares contour extraction, Chaikin smoothing, canvas renderer for organic zones on circle and polygon boards.
+- `src/store.ts` — game state, station elimination, draws/deck, curses, Move, scoring; `newGame` filters stations by the active boundary or circle.
+- `src/data/presets.ts` — preset cities with OSM relation IDs (Kyiv default).
+- `src/components/` — setup map/screen, game header, seeker panel + composer, hider panel + card modal, map view, end modal.

@@ -1,0 +1,464 @@
+import type {
+  AdminArea,
+  AnswerComputation,
+  Bounds,
+  Category,
+  GameSize,
+  LatLng,
+  Mode,
+  PendingQuestion,
+  QuestionKind,
+  TransitStation,
+  Units,
+} from "../types";
+import { POI_META } from "../data/questions";
+import {
+  adminAreaKey,
+  adminDivisionFor,
+  fetchPointAdmins,
+  fetchPois,
+  fetchStationAdmins,
+  getWeatherTable,
+  nearestAmong,
+  nearestPoiToPoint,
+  sampleWeather,
+  weatherValueLabel,
+} from "./external";
+import { formatDistanceMeters, haversineMeters } from "./geo";
+
+export interface SolverContext {
+  bounds: Bounds;
+  hider: LatLng;
+  units: Units;
+  mode: Mode;
+  size: GameSize;
+  stations: TransitStation[];
+}
+
+export function pendingUsesManualInput(p: Pick<PendingQuestion, "kind" | "params">): boolean {
+  if (p.kind === "photo" || p.kind === "field-match" || p.kind === "field-measure") return true;
+  if (p.kind === "tentacle" && !p.params.poiKey) return true;
+  return false;
+}
+
+export interface ManualOption {
+  value: string;
+  label: string;
+}
+
+export function manualAnswerOptions(p: Pick<PendingQuestion, "kind" | "params">): ManualOption[] {
+  if (p.kind === "photo") {
+    return [
+      { value: "photo", label: "Photo sent" },
+      { value: "cannot", label: "Can't answer" },
+    ];
+  }
+  if (p.kind === "field-match") {
+    return [
+      { value: "yes", label: "Yes, same" },
+      { value: "no", label: "No, different" },
+    ];
+  }
+  if (p.kind === "field-measure") {
+    return [
+      { value: "closer", label: "Closer" },
+      { value: "further", label: "Further" },
+    ];
+  }
+  if (p.kind === "tentacle" && !p.params.poiKey) {
+    return [
+      { value: "reach", label: "Within reach" },
+      { value: "outside", label: "Not within reach" },
+    ];
+  }
+  return [];
+}
+
+function positiveNegativeLabels(kind: QuestionKind): { positive: string; negative: string } {
+  switch (kind) {
+    case "radar":
+    case "poi-match":
+    case "coord-match":
+    case "admin-match":
+    case "field-match":
+      return { positive: "Yes", negative: "No" };
+    case "thermometer":
+      return { positive: "Hotter", negative: "Colder" };
+    case "poi-measure":
+    case "field-measure":
+      return { positive: "Closer", negative: "Further" };
+    default:
+      return { positive: "Yes", negative: "No" };
+  }
+}
+
+export function computeBaseReward(
+  mode: Mode,
+  category: Category,
+  negative: boolean,
+  rewardOverride?: { draw: number; keep: number },
+): { draw: number; keep: number } {
+  if (rewardOverride) return rewardOverride;
+  if (mode === "expert") {
+    if (category === "photo") return { draw: 1, keep: 1 };
+    if (category === "weather") return { draw: 2, keep: 1 };
+    return negative ? { draw: 4, keep: 2 } : { draw: 2, keep: 1 };
+  }
+  switch (category) {
+    case "matching":
+    case "measuring":
+      return { draw: 3, keep: 1 };
+    case "radar":
+    case "thermometer":
+      return { draw: 2, keep: 1 };
+    case "tentacles":
+      return { draw: 4, keep: 2 };
+    case "photo":
+      return { draw: 1, keep: 1 };
+    case "weather":
+      return { draw: 2, keep: 1 };
+  }
+}
+
+export function rewardPreviewLines(_mode: Mode, p: Pick<PendingQuestion, "kind" | "category" | "mode">): { label: string; reward: string }[] {
+  const lines: { label: string; reward: string }[] = [];
+  const fmt = (r: { draw: number; keep: number }) => `draw ${r.draw}, keep ${r.keep}`;
+  const m = p.mode ?? _mode;
+  if (m === "expert") {
+    if (p.category === "photo") {
+      lines.push({ label: "Send a photo", reward: fmt({ draw: 1, keep: 1 }) });
+      lines.push({ label: "Can't answer", reward: fmt({ draw: 2, keep: 1 }) });
+      return lines;
+    }
+    if (p.category === "weather") {
+      lines.push({ label: "Higher or lower", reward: fmt({ draw: 2, keep: 1 }) });
+      return lines;
+    }
+    const labs = positiveNegativeLabels(p.kind);
+    lines.push({ label: labs.positive, reward: fmt({ draw: 2, keep: 1 }) });
+    lines.push({ label: labs.negative, reward: fmt({ draw: 4, keep: 2 }) });
+    return lines;
+  }
+  if (p.category === "photo") return [{ label: "Photo or can't answer", reward: fmt({ draw: 1, keep: 1 }) }];
+  const r = computeBaseReward("standard", p.category, false);
+  lines.push({ label: "Answer", reward: fmt(r) });
+  return lines;
+}
+
+function nullComput(poiKey: keyof typeof POI_META, keep: (lat: number, lng: number, i: number) => boolean, detail?: string): AnswerComputation {
+  return {
+    answer: "null",
+    label: "Null",
+    detail: detail ?? `No ${POI_META[poiKey].plural} on the board — that's a null answer. Null answers still earn cards.`,
+    negative: false,
+    keep,
+  };
+}
+
+const keepAll = () => true;
+
+function ordinal(n: number): string {
+  return n === 1 ? "1st" : n === 2 ? "2nd" : n === 3 ? "3rd" : `${n}th`;
+}
+
+function describeDivision(area: AdminArea | null): string {
+  return area ? `${area.name} (OSM level ${area.level})` : "none mapped";
+}
+
+export async function computeAnswer(
+  pending: PendingQuestion,
+  ctx: SolverContext,
+  override?: string,
+): Promise<AnswerComputation> {
+  const { hider, bounds, units, mode, stations } = ctx;
+  const at = pending.at;
+  const p = pending.params;
+
+  // ----- Manual answers -----------------------------------------------------
+  if (pendingUsesManualInput(pending)) {
+    if (!override) throw new Error("This question needs the hider's answer.");
+    if (pending.kind === "photo") {
+      if (override === "cannot") {
+        return {
+          answer: "cannot",
+          label: "Can't answer",
+          detail: "The hider says the subject isn't available in their hiding zone.",
+          negative: false,
+          keep: keepAll,
+          rewardOverride: mode === "expert" ? { draw: 2, keep: 1 } : undefined,
+        };
+      }
+      return {
+        answer: "photo",
+        label: "Photo sent",
+        detail: `Photo requested: ${pending.label}. Photos don't auto-chop the board — use the clues in the picture.`,
+        negative: false,
+        keep: keepAll,
+      };
+    }
+    if (pending.kind === "field-match") {
+      const yes = override === "yes";
+      return {
+        answer: yes ? "yes" : "no",
+        label: yes ? "Yes · same" : "No · different",
+        detail: "Field question — verified by the hider on the ground. The board was not chopped automatically.",
+        negative: !yes,
+        keep: keepAll,
+      };
+    }
+    if (pending.kind === "field-measure") {
+      const closer = override === "closer";
+      return {
+        answer: closer ? "closer" : "further",
+        label: closer ? "Closer" : "Further",
+        detail: "Field question — verified by the hider on the ground. The board was not chopped automatically.",
+        negative: !closer,
+        keep: keepAll,
+      };
+    }
+    if (pending.kind === "tentacle") {
+      const reach = override === "reach";
+      return {
+        answer: reach ? "reach" : "outside",
+        label: reach ? "Within reach" : "Not within reach",
+        detail: "Field question — verified by the hider. The board was not chopped automatically.",
+        negative: false,
+        keep: keepAll,
+      };
+    }
+  }
+
+  // ----- Radar --------------------------------------------------------------
+  if (pending.kind === "radar") {
+    const R = p.radiusM ?? 0;
+    const dH = haversineMeters(hider, at);
+    const yes = dH <= R + 0.01;
+    return {
+      answer: yes ? "yes" : "no",
+      label: yes ? "Yes" : "No",
+      detail: `Hider is ${formatDistanceMeters(dH, units)} from the seekers (radar ${p.radiusLabel ?? formatDistanceMeters(R, units)}).`,
+      negative: !yes,
+      keep: (lat, lng) => {
+        const d = haversineMeters({ lat, lng }, at);
+        return yes ? d <= R + 0.01 : d > R + 0.01;
+      },
+    };
+  }
+
+  // ----- Thermometer --------------------------------------------------------
+  if (pending.kind === "thermometer") {
+    const from = pending.from ?? at;
+    const dPrev = haversineMeters(hider, from);
+    const dNow = haversineMeters(hider, at);
+    const hotter = dNow <= dPrev + 0.001;
+    return {
+      answer: hotter ? "hotter" : "colder",
+      label: hotter ? "Hotter" : "Colder",
+      detail: `Hider was ${formatDistanceMeters(dPrev, units)} away, now ${formatDistanceMeters(dNow, units)} away.`,
+      negative: !hotter,
+      keep: (lat, lng) => {
+        const prev = haversineMeters({ lat, lng }, from);
+        const now = haversineMeters({ lat, lng }, at);
+        return hotter ? now <= prev + 0.001 : now > prev + 0.001;
+      },
+    };
+  }
+
+  // ----- Coordinates --------------------------------------------------------
+  if (pending.kind === "coord-match") {
+    const axis = p.axis ?? "lat";
+    const bS = Math.floor(at[axis]);
+    const bH = Math.floor(hider[axis]);
+    const same = bS === bH;
+    const deg = (v: number) => `${Math.floor(v)}° (${v.toFixed(2)}°)`;
+    return {
+      answer: same ? "yes" : "no",
+      label: same ? "Yes" : "No",
+      detail: same
+        ? `Both in the same ${axis === "lat" ? "latitude" : "longitude"} degree band (${deg(hider[axis])}).`
+        : `Seekers: ${deg(at[axis])} · Hider: ${deg(hider[axis])}.`,
+      negative: !same,
+      keep: (lat, lng) => {
+        const v = axis === "lat" ? lat : lng;
+        return (Math.floor(v) === bS) === same;
+      },
+    };
+  }
+
+  // ----- Administrative divisions & country ---------------------------------
+  if (pending.kind === "admin-match") {
+    if (!stations.length) throw new Error("No transit stations are loaded for this board.");
+    const rank = p.adminRank ?? 0;
+    const [stationAdmins, seekerAdmins] = await Promise.all([fetchStationAdmins(stations, bounds), fetchPointAdmins(at)]);
+    // The hider normally stands at a station: reuse that station's hierarchy. Otherwise look it up.
+    let hiderAdmins: AdminArea[] | null = null;
+    let hiderIdx = -1;
+    let hiderBest = Infinity;
+    for (let i = 0; i < stations.length; i++) {
+      const d = haversineMeters(stations[i], hider);
+      if (d < hiderBest) {
+        hiderBest = d;
+        hiderIdx = i;
+      }
+    }
+    if (hiderIdx >= 0 && hiderBest < 8 && stationAdmins[hiderIdx]) hiderAdmins = stationAdmins[hiderIdx];
+    if (!hiderAdmins) hiderAdmins = await fetchPointAdmins(hider);
+
+    const hiderVal = adminDivisionFor(hiderAdmins, rank);
+    const seekerVal = adminDivisionFor(seekerAdmins, rank);
+    const same = adminAreaKey(hiderVal) === adminAreaKey(seekerVal);
+    const stationVals = stationAdmins.map((h) => (h ? adminDivisionFor(h, rank) : null));
+    const seekerKey = adminAreaKey(seekerVal);
+
+    let detail: string;
+    if (rank === 0) {
+      if (!hiderVal && !seekerVal) detail = "No country boundary is mapped for either spot.";
+      else if (same) detail = `Both in ${hiderVal!.name}.`;
+      else detail = `Hider: ${hiderVal?.name ?? "none mapped"} · Seekers: ${seekerVal?.name ?? "none mapped"}.`;
+    } else if (same) {
+      detail = `Both in ${describeDivision(hiderVal)} — ${ordinal(rank)} administrative division.`;
+    } else {
+      detail = `${ordinal(rank)} admin division · Hider: ${describeDivision(hiderVal)} · Seekers: ${describeDivision(seekerVal)}.`;
+    }
+    const titleWord = rank === 0 ? "country" : `${ordinal(rank)} administrative division`;
+    if (same) detail += ` Same ${titleWord}.`;
+
+    return {
+      answer: same ? "yes" : "no",
+      label: same ? "Yes" : "No",
+      detail,
+      negative: !same,
+      keep: (_lat, _lng, index) => {
+        // Stations whose hierarchy could not be resolved are never eliminated.
+        if (index < 0 || index >= stationAdmins.length || stationAdmins[index] === null) return true;
+        const key = adminAreaKey(stationVals[index]);
+        return same ? key === seekerKey : key !== seekerKey;
+      },
+    };
+  }
+
+  // ----- Matching a nearest POI ---------------------------------------------
+  if (pending.kind === "poi-match") {
+    const poiKey = p.poiKey!;
+    const meta = POI_META[poiKey];
+    const res = await fetchPois(poiKey, bounds);
+    const features = res.features;
+    if (!features.length) {
+      return nullComput(poiKey, keepAll, `No ${meta.plural} were found anywhere on the board — this is a null answer. Null answers still earn cards.`);
+    }
+    const nearS = nearestPoiToPoint(features, at);
+    const nearH = nearestPoiToPoint(features, hider);
+    const same = nearS.index === nearH.index;
+    const fS = features[nearS.index];
+    const fH = features[nearH.index];
+    return {
+      answer: same ? "yes" : "no",
+      label: same ? "Yes" : "No",
+      detail: same
+        ? `Both are nearest to ${fS.name} (${formatDistanceMeters(nearH.distanceM, units)} from the hider).`
+        : `Seekers: ${fS.name} (${formatDistanceMeters(nearS.distanceM, units)}) · Hider: ${fH.name} (${formatDistanceMeters(nearH.distanceM, units)}).`,
+      negative: !same,
+      keep: (lat, lng) => (nearestAmong(features, { lat, lng }) === nearS.index) === same,
+      dataNote: res.truncated ? `OpenStreetMap returned the maximum number of ${meta.plural}; nearest results may be approximate.` : undefined,
+    };
+  }
+
+  // ----- Measuring a POI -----------------------------------------------------
+  if (pending.kind === "poi-measure") {
+    const poiKey = p.poiKey!;
+    const meta = POI_META[poiKey];
+    const res = await fetchPois(poiKey, bounds);
+    const features = res.features;
+    if (!features.length) {
+      return nullComput(poiKey, keepAll, `No ${meta.plural} were found anywhere on the board — this is a null answer. Null answers still earn cards.`);
+    }
+    const dS = nearestPoiToPoint(features, at).distanceM;
+    const dH = nearestPoiToPoint(features, hider).distanceM;
+    const closer = dH <= dS;
+    return {
+      answer: closer ? "closer" : "further",
+      label: closer ? "Closer" : "Further",
+      detail: `Nearest ${meta.label.toLowerCase()}: seekers ${formatDistanceMeters(dS, units)}, hider ${formatDistanceMeters(dH, units)}.`,
+      negative: !closer,
+      keep: (lat, lng) => {
+        const d = nearestPoiToPoint(features, { lat, lng }).distanceM;
+        return closer ? d <= dS + 0.05 : d > dS + 0.05;
+      },
+      dataNote: res.truncated ? `OpenStreetMap returned the maximum number of ${meta.plural}; nearest results may be approximate.` : undefined,
+    };
+  }
+
+  // ----- Tentacles ------------------------------------------------------------
+  if (pending.kind === "tentacle") {
+    const poiKey = p.poiKey!;
+    const meta = POI_META[poiKey];
+    const R = p.radiusM ?? 0;
+    const res = await fetchPois(poiKey, bounds);
+    const features = res.features;
+    const dHS = haversineMeters(hider, at);
+    if (dHS > R + 0.01) {
+      return {
+        answer: "outside",
+        label: "Not within reach",
+        detail: `Hider is ${formatDistanceMeters(dHS, units)} from the seekers — outside the ${p.radiusLabel} reach of ${meta.plural}.`,
+        negative: false,
+        keep: (lat, lng) => haversineMeters({ lat, lng }, at) > R + 0.01,
+        dataNote: res.truncated ? `OpenStreetMap returned the maximum number of ${meta.plural}.` : undefined,
+      };
+    }
+    const candidates = features.filter((f) => haversineMeters(f, at) <= R + 0.01);
+    if (!candidates.length) {
+      return nullComput(
+        poiKey,
+        (lat, lng) => haversineMeters({ lat, lng }, at) <= R + 0.01,
+        `Hider is within reach, but there are no ${meta.plural} within ${p.radiusLabel} of the seekers — null answer.`,
+      );
+    }
+    const targetIdx = nearestAmong(candidates, hider);
+    const target = candidates[targetIdx];
+    const dHT = haversineMeters(hider, target);
+    return {
+      answer: "named",
+      label: target.name,
+      detail: `Hider is within ${p.radiusLabel} of the seekers and nearest to ${target.name} (${formatDistanceMeters(dHT, units)}). ${candidates.length} ${candidates.length === 1 ? "candidate" : "candidates"} in reach.`,
+      negative: false,
+      keep: (lat, lng) => haversineMeters({ lat, lng }, at) <= R + 0.01 && nearestAmong(candidates, { lat, lng }) === targetIdx,
+      dataNote: res.truncated ? `OpenStreetMap returned the maximum number of ${meta.plural}; nearest results may be approximate.` : undefined,
+    };
+  }
+
+  // ----- Weather --------------------------------------------------------------
+  if (pending.kind === "weather") {
+    const metric = p.weatherKey!;
+    const table = await getWeatherTable(bounds);
+    const vH = sampleWeather(table, hider.lat, hider.lng, metric);
+    const vS = sampleWeather(table, at.lat, at.lng, metric);
+    if (!Number.isFinite(vH) || !Number.isFinite(vS)) {
+      throw new Error("Live weather data is unavailable for this area right now.");
+    }
+    const tol = metric === "temperature" ? 0.05 : metric === "wind" ? 0.2 : metric === "air" ? 1 : 0.5;
+    const diff = vH - vS;
+    const answer = diff > tol ? "higher" : diff < -tol ? "lower" : "equal";
+    const label = answer === "higher" ? "Higher" : answer === "lower" ? "Lower" : "Equal";
+    const fmt = (v: number) => weatherValueLabel(metric, v, units);
+    return {
+      answer,
+      label,
+      detail: `Hider: ${fmt(vH)} · Seekers: ${fmt(vS)}. Live Open-Meteo reading, interpolated across the board.`,
+      negative: false,
+      keep: (lat, lng) => {
+        if (answer === "equal") return true;
+        const v = sampleWeather(table, lat, lng, metric);
+        if (!Number.isFinite(v)) return false;
+        const d = v - vS;
+        return answer === "higher" ? d > tol : d < -tol;
+      },
+    };
+  }
+
+  throw new Error("Unsupported question kind.");
+}
+
+export function rewardFor(pending: PendingQuestion, mode: Mode, answer: AnswerComputation): { draw: number; keep: number } {
+  return computeBaseReward(mode, pending.category, answer.negative, answer.rewardOverride);
+}

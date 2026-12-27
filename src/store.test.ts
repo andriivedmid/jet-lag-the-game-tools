@@ -1,0 +1,802 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { GameConfig, PendingQuestion, QuestionDef, TransitStation } from "./types";
+import {
+  askBlockReason,
+  bannedCategoriesOf,
+  blockingCurseOf,
+  currentStationOf,
+  expertAskedInCycle,
+  getElapsedSec,
+  handLimitOf,
+  useGame,
+} from "./store";
+import { buildPending } from "./lib/pending";
+import { getDefsFor } from "./data/questions";
+import { getCard } from "./data/cards";
+import { clearAdminCaches, clearPoiCache, clearStationCache } from "./lib/external";
+
+const SF = { lat: 37.7749, lng: -122.4194 };
+
+const STATIONS: TransitStation[] = [
+  { id: "node/1", name: "Near A", lat: 37.78, lng: -122.42, kind: "subway" }, // 0.57 km
+  { id: "node/2", name: "Near B", lat: 37.77, lng: -122.412, kind: "rail" }, // 0.85 km
+  { id: "node/3", name: "Near C", lat: 37.778, lng: -122.428, kind: "tram" }, // 0.83 km
+  { id: "node/4", name: "Far A", lat: 37.792, lng: -122.432, kind: "rail" }, // 2.20 km
+  { id: "node/5", name: "Far B", lat: 37.755, lng: -122.41, kind: "bus" }, // 2.36 km
+  { id: "node/6", name: "Far C", lat: 37.785, lng: -122.4, kind: "ferry" }, // 2.04 km
+];
+
+function config(over: Partial<GameConfig> = {}): GameConfig {
+  return {
+    mode: "standard",
+    size: "small",
+    units: "imperial",
+    center: { ...SF, label: "San Francisco, CA" },
+    radiusKm: 2.5,
+    seekerStart: { ...SF },
+    hiderStart: { lat: STATIONS[0].lat, lng: STATIONS[0].lng },
+    hiderName: "Sam",
+    seekerName: "Ben & Adam",
+    transitTypes: ["rail", "subway", "tram", "bus", "ferry", "other"],
+    ...over,
+  };
+}
+
+function start(over: Partial<GameConfig> = {}, autoAnswer = true, stations: TransitStation[] = STATIONS) {
+  const ok = useGame.getState().newGame(config(over), autoAnswer, stations);
+  expect(ok).toBe(true);
+}
+
+function def(mode: "standard" | "expert", size: "small" | "medium" | "large", category: "radar" | "photo" | "matching" | "thermometer" | "weather", indexOrLabel: number | string): QuestionDef {
+  const defs = getDefsFor(mode, size, category);
+  const d = typeof indexOrLabel === "number" ? defs[indexOrLabel] : defs.find((x) => x.label === indexOrLabel);
+  if (!d) throw new Error(`No def ${String(indexOrLabel)} in ${mode}/${size}/${category}`);
+  return d;
+}
+
+function makePending(d: QuestionDef, custom?: { meters: number; label: string }): PendingQuestion {
+  const s = useGame.getState();
+  return buildPending(
+    d,
+    { config: s.config!, seeker: s.seeker, lastQuestionAt: s.lastQuestionAt, history: s.history, expertAsked: s.expertAsked },
+    custom,
+  );
+}
+
+function ask(d: QuestionDef, custom?: { meters: number; label: string }): PendingQuestion {
+  const pq = makePending(d, custom);
+  useGame.getState().askQuestion(pq);
+  return pq;
+}
+
+async function askAndAnswer(d: QuestionDef, override?: string): Promise<PendingQuestion> {
+  const pq = ask(d);
+  const ok = await useGame.getState().answerPending(override);
+  expect(ok).toBe(true);
+  return pq;
+}
+
+function keepFirstOfEachDraw() {
+  while (useGame.getState().draws.length) {
+    const s = useGame.getState();
+    const d = s.draws[0];
+    expect(s.keepDraw(d.id, [0])).toBe(true);
+  }
+}
+
+beforeEach(() => {
+  clearAdminCaches();
+  clearPoiCache();
+  clearStationCache();
+  useGame.setState({ leaderboard: [], lastResult: null, endModalOpen: false, toasts: [] });
+});
+afterEach(() => {
+  vi.restoreAllMocks();
+  clearAdminCaches();
+  clearPoiCache();
+});
+
+describe("new game", () => {
+  it("starts a Standard round on transit stations: every station possible, 100-card deck, empty hand", () => {
+    start();
+    const s = useGame.getState();
+    expect(s.screen).toBe("game");
+    expect(s.phase).toBe("seeking");
+    expect(s.role).toBe("seeker");
+    expect(s.board!.stations).toHaveLength(6);
+    expect(s.board!.remaining).toBe(6);
+    expect(s.board!.total).toBe(6);
+    expect(s.deck).toHaveLength(100);
+    expect(s.hand).toHaveLength(0);
+    expect(s.clockRunning).toBe(true);
+    expect(s.roundNumber).toBe(1);
+    expect(currentStationOf(s)?.name).toBe("Near A");
+  });
+
+  it("only keeps stations inside the circular board", () => {
+    const outside: TransitStation = { id: "node/99", name: "Outside", lat: 37.9, lng: -122.4194, kind: "rail" };
+    start({}, true, [...STATIONS, outside]);
+    const s = useGame.getState();
+    expect(s.board!.stations.map((x) => x.id)).not.toContain("node/99");
+    expect(s.board!.total).toBe(6);
+  });
+
+  it("only keeps stations inside the city boundary polygon and honors holes", () => {
+    const outer = [
+      { lat: 37.72, lng: -122.46 },
+      { lat: 37.72, lng: -122.38 },
+      { lat: 37.82, lng: -122.38 },
+      { lat: 37.82, lng: -122.46 },
+    ];
+    const hole = [
+      { lat: 37.74, lng: -122.42 },
+      { lat: 37.74, lng: -122.4 },
+      { lat: 37.76, lng: -122.4 },
+      { lat: 37.76, lng: -122.42 },
+    ];
+    const outside: TransitStation = { id: "node/99", name: "Outside", lat: 37.9, lng: -122.4194, kind: "rail" };
+    start(
+      {
+        boundary: [{ outer, holes: [hole] }],
+        boundaryName: "Test City",
+        boundaryOsmId: 1,
+        boundaryAreaSqMi: 47,
+        autoSize: true,
+      },
+      true,
+      [...STATIONS, outside],
+    );
+    const s = useGame.getState();
+    const ids = s.board!.stations.map((x) => x.id);
+    expect(ids).not.toContain("node/99"); // outside the outer ring
+    expect(ids).not.toContain("node/5"); // inside the enclave hole
+    expect(ids.sort()).toEqual(["node/1", "node/2", "node/3", "node/4", "node/6"]);
+    expect(s.board!.total).toBe(5);
+    expect(s.config!.boundaryName).toBe("Test City");
+    expect(s.config!.autoSize).toBe(true);
+    expect(s.board!.bounds.west).toBeLessThan(-122.45);
+  });
+
+  it("refuses to start without stations inside the circle", () => {
+    useGame.getState().resetToSetup();
+    const res = useGame.getState().newGame(config(), true, []);
+    expect(res).toBe(false);
+    expect(useGame.getState().screen).toBe("setup");
+  });
+
+  it("only includes stations whose transit type is selected", () => {
+    const ok = useGame.getState().newGame(config({ transitTypes: ["subway"] }), true, STATIONS);
+    expect(ok).toBe(true);
+    const s = useGame.getState();
+    expect(s.board!.stations.map((x) => x.id)).toEqual(["node/1"]);
+    expect(s.board!.total).toBe(1);
+    expect(currentStationOf(s)?.kind).toBe("subway");
+    // Hider snaps to an allowed station even if the requested spot was another type.
+    useGame.getState().resetToSetup();
+    useGame.getState().newGame(config({ transitTypes: ["rail", "ferry"], hiderStart: { lat: STATIONS[0].lat, lng: STATIONS[0].lng } }), true, STATIONS);
+    const s2 = useGame.getState();
+    expect(s2.board!.stations.map((x) => x.kind).sort()).toEqual(["ferry", "rail", "rail"]);
+    expect(s2.board!.stations.every((x) => x.kind === "rail" || x.kind === "ferry")).toBe(true);
+    expect(currentStationOf(s2)).not.toBeNull();
+    expect(["rail", "ferry"]).toContain(currentStationOf(s2)!.kind);
+  });
+
+  it("refuses to start when the selected transit types have no stations", () => {
+    useGame.getState().resetToSetup();
+    const res = useGame.getState().newGame(config({ transitTypes: ["other"] }), true, STATIONS);
+    expect(res).toBe(false);
+    expect(useGame.getState().screen).toBe("setup");
+  });
+
+  it("starts an Expert round with a Veto in hand, 49 cards in deck and 6 stations", () => {
+    start({ mode: "expert" });
+    const s = useGame.getState();
+    expect(s.hand.map((c) => c.defId)).toEqual(["power-veto"]);
+    expect(s.deck).toHaveLength(49);
+    expect(s.board!.total).toBe(6);
+  });
+
+  it("snaps the hider to the nearest station to the requested hideout", () => {
+    start({ hiderStart: { lat: 37.7702, lng: -122.4122 } });
+    expect(currentStationOf(useGame.getState())?.id).toBe("node/2");
+  });
+
+  it("resetToSetup keeps the leaderboard and previous config for prefill", () => {
+    start();
+    useGame.getState().endRound("gaveup");
+    const resultCount = useGame.getState().leaderboard.length;
+    useGame.getState().resetToSetup();
+    const s = useGame.getState();
+    expect(s.screen).toBe("setup");
+    expect(s.leaderboard).toHaveLength(resultCount);
+    expect(s.config!.center.label).toBe("San Francisco, CA");
+  });
+});
+
+describe("radar answers, stations and draws", () => {
+  it("yes: keeps only stations within 1 mi, draws 2 keep 1, then auto-returns to the seeker view", async () => {
+    start({}, true);
+    await askAndAnswer(def("standard", "small", "radar", "1 mi"));
+    let s = useGame.getState();
+    expect(s.pendingQuestion).toBeNull();
+    expect(s.history[0].answer).toBe("yes");
+    expect(s.history[0].eliminated).toBe(3); // the three far stations are chopped
+    expect(s.board!.remaining).toBe(3);
+    expect(s.draws).toHaveLength(1);
+    expect(s.draws[0].cards).toHaveLength(2);
+    expect(s.draws[0].keep).toBe(1);
+    expect(s.role).toBe("hider");
+    expect(s.keepDraw(s.draws[0].id, [0])).toBe(true);
+    s = useGame.getState();
+    expect(s.hand).toHaveLength(1);
+    expect(s.draws).toHaveLength(0);
+    expect(s.role).toBe("seeker");
+    expect(s.discard).toHaveLength(1);
+  });
+
+  it("no: keeps stations outside the circle and an Expert No pays 4 cards keep 2", async () => {
+    start({ mode: "expert", hiderStart: { lat: STATIONS[3].lat, lng: STATIONS[3].lng } }, true);
+    await askAndAnswer(def("expert", "small", "radar", "1 mi"));
+    const s = useGame.getState();
+    expect(s.history[0].answer).toBe("no");
+    expect(s.history[0].eliminated).toBe(3); // the three near stations are chopped
+    expect(s.board!.remaining).toBe(3);
+    expect(s.history[0].reward).toEqual({ draw: 4, keep: 2 });
+    expect(s.draws[0].cards).toHaveLength(4);
+    expect(s.draws[0].keep).toBe(2);
+    expect(s.hand).toHaveLength(1); // starting veto
+  });
+
+  it("an Expert Yes only pays 2 cards keep 1", async () => {
+    start({ mode: "expert" }, true);
+    await askAndAnswer(def("expert", "small", "radar", "1 mi"));
+    const s = useGame.getState();
+    expect(s.history[0].answer).toBe("yes");
+    expect(s.history[0].reward).toEqual({ draw: 2, keep: 1 });
+    expect(s.draws[0].keep).toBe(1);
+  });
+
+  it("you can keep 0 cards: all drawn cards are discarded and the draw resolves", async () => {
+    start({}, true);
+    await askAndAnswer(def("standard", "small", "radar", "1 mi"));
+    let s = useGame.getState();
+    const drawId = s.draws[0].id;
+    expect(s.keepDraw(drawId, [0, 1])).toBe(false); // keep 1 max
+    expect(useGame.getState().draws).toHaveLength(1);
+    expect(useGame.getState().keepDraw(drawId, [])).toBe(true); // keep none
+    s = useGame.getState();
+    expect(s.hand).toHaveLength(0);
+    expect(s.draws).toHaveLength(0);
+    expect(s.discard).toHaveLength(2);
+    expect(s.role).toBe("seeker");
+  });
+
+  it("keeping more than the keep count is rejected, and hand capacity is enforced", async () => {
+    start({}, true);
+    await askAndAnswer(def("standard", "small", "radar", "1 mi"));
+    let s = useGame.getState();
+    const drawId = s.draws[0].id;
+    expect(s.keepDraw(drawId, [0, 1])).toBe(false);
+    // Fill the hand to 6 cards while resolving a fresh draw
+    useGame.getState().keepDraw(drawId, []);
+    useGame.setState({ hand: Array.from({ length: 6 }, (_, i) => ({ uid: `h${i}`, defId: "time-1" })) });
+    await askAndAnswer(def("standard", "small", "radar", "1 mi"));
+    s = useGame.getState();
+    expect(s.keepDraw(s.draws[0].id, [0])).toBe(false); // no room
+    expect(s.keepDraw(s.draws[0].id, [])).toBe(true); // but keeping 0 always works
+  });
+
+  it("blocks asking when the hider is over the hand limit, and unblocks after discarding", () => {
+    start({}, true);
+    useGame.setState({ hand: Array.from({ length: 7 }, (_, i) => ({ uid: `h${i}`, defId: "time-1" })) });
+    expect(askBlockReason(useGame.getState())).toContain("over their hand limit");
+    useGame.getState().askQuestion(makePending(def("standard", "small", "radar", "1 mi")));
+    expect(askBlockReason(useGame.getState())).toContain("hasn't answered");
+    useGame.setState({ pendingQuestion: null });
+    useGame.getState().discardHandCard("h0");
+    expect(askBlockReason(useGame.getState())).toBeNull();
+  });
+});
+
+describe("repeats, Expert cycle, Veto and Randomize", () => {
+  it("expenses standard repeats: second ask pays the reward twice as two separate draws", async () => {
+    start({}, false);
+    useGame.setState({ role: "hider" });
+    const radar = def("standard", "small", "radar", "1 mi");
+    const first = await askAndAnswer(radar);
+    let s = useGame.getState();
+    expect(s.keepDraw(s.draws[0].id, [0])).toBe(true);
+    const second = ask(radar);
+    expect(second.repeatCount).toBe(1);
+    expect(await useGame.getState().answerPending()).toBe(true);
+    s = useGame.getState();
+    expect(s.history[s.history.length - 1].reward).toEqual({ draw: 4, keep: 2 });
+    expect(s.draws).toHaveLength(2);
+    expect(s.draws[0].rewardTotal).toBe(2);
+    expect(s.draws[1].rewardIndex).toBe(2);
+    expect(first.id).not.toBe(second.id);
+    expect(s.keepDraw(s.draws[0].id, [0, 1])).toBe(false); // 2 draw, keep 1 per instance
+    expect(useGame.getState().keepDraw(s.draws[0].id, [0])).toBe(true);
+    s = useGame.getState();
+    expect(s.draws).toHaveLength(1);
+    expect(s.role).toBe("hider");
+    expect(useGame.getState().keepDraw(s.draws[0].id, [])).toBe(true);
+    expect(useGame.getState().draws).toHaveLength(0);
+  });
+
+  it("Expert cycle blocks a repeat in the UI helper until the category is exhausted, then resets", async () => {
+    start({ mode: "expert" }, true);
+    const radarDefs = getDefsFor("expert", "small", "radar");
+    const radar = radarDefs[0];
+    await askAndAnswer(radar);
+    let s = useGame.getState();
+    expect(expertAskedInCycle(s, "radar").has(radar.id)).toBe(true);
+    s.keepDraw(s.draws[0].id, [0]);
+    useGame.setState({ expertAsked: { ...useGame.getState().expertAsked, radar: radarDefs.map((d) => d.id) } });
+    expect(expertAskedInCycle(useGame.getState(), "radar").size).toBe(0);
+    await askAndAnswer(radarDefs[1]);
+    s = useGame.getState();
+    expect(s.expertAsked.radar).toEqual([radarDefs[1].id]);
+  });
+
+  it("Veto resolves with no cards and no chop but still counts as asked in Standard", () => {
+    start({}, false);
+    useGame.setState({ hand: [{ uid: "v", defId: "power-veto" }, { uid: "t", defId: "time-2" }] });
+    const pq = ask(def("standard", "small", "radar", "1 mi"));
+    expect(useGame.getState().vetoPending()).toBe(true);
+    let s = useGame.getState();
+    expect(s.pendingQuestion).toBeNull();
+    expect(s.draws).toHaveLength(0);
+    expect(s.hand.map((c) => c.uid)).toEqual(["t"]);
+    expect(s.discard).toContain("power-veto");
+    expect(s.history[0].status).toBe("vetoed");
+    expect(s.board!.remaining).toBe(6);
+    expect(s.lastQuestionAt).toEqual(pq.at);
+    const again = ask(def("standard", "small", "radar", "1 mi"));
+    expect(again.askKey).toBe(pq.askKey);
+    expect(again.repeatCount).toBe(1);
+  });
+
+  it("Veto in Expert does not count toward the category cycle", () => {
+    start({ mode: "expert" }, false);
+    const radar = def("expert", "small", "radar", 0);
+    ask(radar);
+    expect(useGame.getState().vetoPending()).toBe(true);
+    const s = useGame.getState();
+    expect(s.hand).toHaveLength(0);
+    expect(expertAskedInCycle(s, "radar").has(radar.id)).toBe(false);
+    expect(ask(radar).repeatCount).toBe(0);
+  });
+
+  it("Randomize replaces the question with a different unasked one and the original doesn't count", () => {
+    start({}, false);
+    useGame.setState({ hand: [{ uid: "r", defId: "power-randomize" }] });
+    const original = ask(def("standard", "small", "radar", "1 mi"));
+    expect(useGame.getState().randomizePending()).toBe(true);
+    const s = useGame.getState();
+    expect(s.pendingQuestion).not.toBeNull();
+    expect(s.pendingQuestion!.id).not.toBe(original.id);
+    expect(s.pendingQuestion!.defId).not.toBe(original.defId);
+    expect(s.pendingQuestion!.category).toBe("radar");
+    expect(s.history[0].status).toBe("randomized");
+    expect(s.hand).toHaveLength(0);
+  });
+
+  it("Randomize fails without consuming the card when no unasked question fits the spot", () => {
+    start({}, false);
+    useGame.setState({ hand: [{ uid: "r", defId: "power-randomize" }] });
+    const thermo = getDefsFor("standard", "small", "thermometer")[0]; // ½ mi
+    ask(thermo);
+    // Seeker hasn't travelled, so neither 3 mi alternative nor any other fit; the only other thermometer needs travel.
+    expect(useGame.getState().randomizePending()).toBe(false);
+    expect(useGame.getState().hand).toHaveLength(1);
+    expect(useGame.getState().pendingQuestion?.defId).toBe(thermo.id);
+  });
+});
+
+describe("photo, field and manual answers", () => {
+  it("photo manual: cannot answer pays 2 draw / 1 keep in Expert and never chops stations", async () => {
+    start({ mode: "expert" }, false);
+    await askAndAnswer(def("expert", "small", "photo", 0), "cannot");
+    const s = useGame.getState();
+    expect(s.board!.remaining).toBe(6);
+    expect(s.history[0].answerLabel).toBe("Can't answer");
+    expect(s.history[0].reward).toEqual({ draw: 2, keep: 1 });
+    expect(s.draws[0].cards).toHaveLength(2);
+  });
+
+  it("photo manual: photo sent pays 1 keep 1 in Expert and does not chop", async () => {
+    start({ mode: "expert" }, false);
+    await askAndAnswer(def("expert", "small", "photo", 0), "photo");
+    const s = useGame.getState();
+    expect(s.history[0].answerLabel).toBe("Photo sent");
+    expect(s.history[0].reward).toEqual({ draw: 1, keep: 1 });
+    expect(s.board!.remaining).toBe(6);
+  });
+
+  it("field matching: a No in Expert pays 4/2, doesn't chop, and records the field check", async () => {
+    start({ mode: "expert" }, true);
+    const field = def("expert", "small", "matching", "Landmass");
+    expect(field.kind).toBe("field-match");
+    await askAndAnswer(field, "no");
+    const s = useGame.getState();
+    expect(s.history[0].answer).toBe("no");
+    expect(s.history[0].reward).toEqual({ draw: 4, keep: 2 });
+    expect(s.history[0].eliminated).toBe(0);
+    expect(s.board!.remaining).toBe(6);
+    expect(s.draws[0].cards).toHaveLength(4);
+  });
+});
+
+describe("administrative divisions in the store", () => {
+  it("Expert 2nd admin division auto-chops stations in other counties and keeps the hider's station", async () => {
+    const elems = STATIONS.map((st, i) => {
+      const id = Number(st.id.split("/")[1]);
+      const county = i === 2 || i === 3 ? "County B" : "County A";
+      const areas = [
+        { level: 2, id: "3600000002", name: "Countryland" },
+        { level: 4, id: "3600000004", name: "State X" },
+        { level: 6, id: county === "County A" ? "3600000100" : "3600000101", name: county },
+        { level: 8, id: `360000020${i}`, name: `City ${i}` },
+      ];
+      return { type: "node", id, tags: { name: st.name, admin_is_in: areas.map((a) => `{${a.level}:${a.name}|${a.id}}`).join(";") } };
+    });
+    const seekerAreas = [
+      { level: 2, id: "3600000002", name: "Countryland" },
+      { level: 4, id: "3600000004", name: "State X" },
+      { level: 6, id: "3600000100", name: "County A" },
+      { level: 8, id: "3600000200", name: "City 0" },
+    ];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: unknown, init?: { body?: string }) => {
+        const body = decodeURIComponent(String(init?.body ?? ""));
+        const elements = body.includes("admin_is_in")
+          ? elems
+          : seekerAreas.map((a) => ({ type: "area", id: Number(a.id), tags: { admin_level: String(a.level), name: a.name } }));
+        return new Response(JSON.stringify({ elements }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }),
+    );
+    start({ mode: "expert" }, true);
+    const adminDef = def("expert", "small", "matching", "2nd admin. division");
+    expect(adminDef.kind).toBe("admin-match");
+    const pq = await askAndAnswer(adminDef);
+    const s = useGame.getState();
+    expect(pq.params.adminRank).toBe(2);
+    expect(s.history[0].answer).toBe("yes");
+    expect(s.history[0].eliminated).toBe(2); // Near C and Far A are in County B
+    expect(s.board!.remaining).toBe(4);
+    const mask = Array.from(atob(s.board!.mask)).map((c) => c.charCodeAt(0));
+    expect(mask).toEqual([1, 1, 0, 0, 1, 1]);
+    expect(useGame.getState().history[0].detail).toContain("County A");
+  });
+});
+
+describe("curses & power-ups", () => {
+  it("free-question curse blocks questions until cleared, then next question draws no cards", async () => {
+    start({}, true);
+    useGame.setState({ hand: [{ uid: "fc", defId: "c-impressionable-consumer" }, { uid: "t", defId: "time-2" }] });
+    expect(useGame.getState().castCurse("fc", {}).ok).toBe(true);
+    let s = useGame.getState();
+    expect(blockingCurseOf(s)?.title).toBe("Curse of the Impressionable Consumer");
+    expect(askBlockReason(s)).toContain("Impressionable Consumer");
+    useGame.getState().clearCurse(s.activeCurses[0].id);
+    s = useGame.getState();
+    expect(s.flags.freeNextQuestion).toBe(true);
+    const beforeDeck = s.deck.length;
+    await askAndAnswer(def("standard", "small", "radar", "1 mi"));
+    s = useGame.getState();
+    expect(s.history[0].reward).toBeNull();
+    expect(s.draws).toHaveLength(0);
+    expect(s.flags.freeNextQuestion).toBe(false);
+    expect(s.deck.length).toBe(beforeDeck);
+    expect(s.hand.map((c) => c.uid)).toEqual(["t"]);
+    expect(s.board!.remaining).toBe(3); // board still gets chopped
+  });
+
+  it("Overflowing Chalice: costs a discard, adds +1 draw on the next three reward draws", async () => {
+    start({}, true);
+    useGame.setState({
+      hand: [{ uid: "oc", defId: "c-overflowing-chalice" }, { uid: "t", defId: "time-2" }],
+      deck: [...Array(10).fill("time-1"), ...useGame.getState().deck],
+    });
+    expect(useGame.getState().castCurse("oc", {}).ok).toBe(false);
+    expect(useGame.getState().castCurse("oc", { costCards: ["t"] }).ok).toBe(true);
+    expect(useGame.getState().activeCurses[0].charges).toBe(3);
+    await askAndAnswer(def("standard", "small", "radar", "1 mi"));
+    let s = useGame.getState();
+    expect(s.draws[0].cards).toHaveLength(3);
+    expect(s.activeCurses[0].charges).toBe(2);
+    expect(s.keepDraw(s.draws[0].id, [0])).toBe(true);
+    await askAndAnswer(def("standard", "small", "radar", "3 mi"));
+    s = useGame.getState();
+    expect(s.draws[0].cards).toHaveLength(3);
+    expect(s.activeCurses[0].charges).toBe(1);
+  });
+
+  it("Pocketwatch: lowers hand limit by 1 and lets any number of time bonuses count as 1 kept card", async () => {
+    start({}, true);
+    useGame.setState({
+      hand: [{ uid: "pw", defId: "x-pocketwatch" }],
+      deck: ["time-2", "time-1", "time-3", ...useGame.getState().deck],
+    });
+    expect(useGame.getState().castCurse("pw", {}).ok).toBe(true);
+    expect(handLimitOf(useGame.getState())).toBe(5);
+    expect(useGame.getState().activeCurses[0].special).toBe("pocketwatch");
+    await askAndAnswer(def("standard", "small", "radar", "1 mi"));
+    let s = useGame.getState();
+    expect(s.draws[0].allowUnlimitedTimeBonuses).toBe(true);
+    expect(s.draws[0].cards).toEqual(["time-2", "time-1"]);
+    expect(s.keepDraw(s.draws[0].id, [0, 1])).toBe(true); // two time bonuses = one keep slot
+    s = useGame.getState();
+    expect(s.hand.map((c) => c.defId)).toEqual(["time-2", "time-1"]);
+  });
+
+  it("Pocketwatch allows keeping 0 cards and rejects too many non-time cards", async () => {
+    start({}, true);
+    useGame.setState({
+      hand: [{ uid: "pw", defId: "x-pocketwatch" }],
+      deck: ["time-2", "power-veto", "time-3", "c-cairn", ...useGame.getState().deck],
+    });
+    useGame.getState().castCurse("pw", {});
+    await askAndAnswer(def("standard", "small", "radar", "1 mi"));
+    let s = useGame.getState();
+    expect(s.draws[0].cards).toEqual(["time-2", "power-veto"]);
+    expect(s.keepDraw(s.draws[0].id, [0, 1])).toBe(false); // time + other = 2 slots > 1
+    expect(s.keepDraw(s.draws[0].id, [])).toBe(true); // keep none
+    s = useGame.getState();
+    expect(s.hand).toHaveLength(0);
+    expect(s.discard).toEqual(expect.arrayContaining(["time-2", "power-veto"]));
+  });
+
+  it("Sandman: discards non-time cards from hand and strips non-time cards from the deck", () => {
+    start({}, true);
+    useGame.setState({
+      hand: [
+        { uid: "sm", defId: "x-sandman" },
+        { uid: "t", defId: "time-2" },
+        { uid: "v", defId: "power-veto" },
+        { uid: "c", defId: "c-cairn" },
+      ],
+    });
+    expect(useGame.getState().castCurse("sm", {}).ok).toBe(true);
+    const s = useGame.getState();
+    expect(s.hand.map((c) => c.uid)).toEqual(["t"]);
+    expect(s.discard).toEqual(expect.arrayContaining(["x-sandman", "power-veto", "c-cairn"]));
+    expect(s.deck.length).toBeGreaterThan(0);
+    expect(s.deck.every((id) => getCard(id).kind === "time")).toBe(true);
+    expect(s.activeCurses[0].special).toBe("sandman");
+  });
+
+  it("Drained Brain: discards the hand, requires a ban choice, blocks that category and not the pending one", () => {
+    start({}, false);
+    useGame.setState({
+      hand: [
+        { uid: "db", defId: "c-drained-brain" },
+        { uid: "t", defId: "time-2" },
+        { uid: "t2", defId: "time-3" },
+      ],
+    });
+    expect(useGame.getState().castCurse("db", {}).ok).toBe(false);
+    expect(useGame.getState().hand).toHaveLength(3);
+    expect(useGame.getState().castCurse("db", { banCategory: "radar" }).ok).toBe(true);
+    let s = useGame.getState();
+    expect(s.hand).toHaveLength(0);
+    expect(bannedCategoriesOf(s).has("radar")).toBe(true);
+    expect(s.activeCurses[0].special).toBe("drained-brain");
+    useGame.getState().clearCurse(s.activeCurses[0].id);
+    expect(useGame.getState().activeCurses).toHaveLength(1); // can't be cleared manually
+
+    useGame.getState().resetToSetup();
+    start({}, false);
+    const radar = ask(def("standard", "small", "radar", "1 mi"));
+    useGame.setState({ hand: [{ uid: "db2", defId: "c-drained-brain" }] });
+    const blocked = useGame.getState().castCurse("db2", { banCategory: radar.category });
+    expect(blocked.ok).toBe(false);
+    if (!blocked.ok) expect(blocked.error).toContain("waiting for an answer");
+    expect(useGame.getState().hand).toHaveLength(1);
+  });
+
+  it("Spotty Memory: discards a time bonus, rolls a disabled category and rerolls after answering", async () => {
+    const spy = vi.spyOn(Math, "random").mockReturnValue(0.05);
+    start({}, true);
+    useGame.setState({
+      hand: [{ uid: "sp", defId: "c-spotty-memory" }, { uid: "t", defId: "time-2" }],
+    });
+    expect(useGame.getState().castCurse("sp", {}).ok).toBe(false);
+    expect(useGame.getState().castCurse("sp", { costCards: ["t"] }).ok).toBe(true);
+    let s = useGame.getState();
+    expect(s.activeCurses[0].special).toBe("spotty-memory");
+    expect(s.activeCurses[0].category).toBe("radar"); // first category, random = 0.05
+    // Move the rolled ban to photo so radar can be asked; after the answer it should reroll to the first non-radar category (thermometer).
+    useGame.setState({ activeCurses: s.activeCurses.map((c) => (c.special === "spotty-memory" ? { ...c, category: "photo" as const } : c)) });
+    await askAndAnswer(def("standard", "small", "radar", "1 mi"));
+    s = useGame.getState();
+    expect(s.activeCurses.find((c) => c.special === "spotty-memory")?.category).toBe("thermometer");
+    spy.mockRestore();
+  });
+
+  it("dice curses: a safe roll fizzles, an unsafe roll becomes active, only one blocking curse at a time, bonus claim", () => {
+    const spy = vi.spyOn(Math, "random").mockReturnValue(0.7); // d6 = 5, safe for 'high'
+    start({}, true);
+    useGame.setState({ hand: [{ uid: "et", defId: "c-endless-tumble" }, { uid: "cg", defId: "c-cairn" }] });
+    const safe = useGame.getState().castCurse("et", {});
+    expect(safe.ok).toBe(true);
+    if (safe.ok) {
+      expect(safe.rolled).toBe(5);
+      expect(safe.safe).toBe(true);
+      expect(safe.cast).toBe(false);
+    }
+    expect(useGame.getState().activeCurses).toHaveLength(0);
+    expect(useGame.getState().hand.map((c) => c.uid)).toEqual(["cg"]);
+    spy.mockReturnValue(0.3); // d6 = 2, unsafe
+    useGame.setState({ hand: [{ uid: "et2", defId: "c-endless-tumble" }, { uid: "cg", defId: "c-cairn" }] });
+    const unsafe = useGame.getState().castCurse("et2", {});
+    expect(unsafe.ok && unsafe.cast).toBe(true);
+    let s = useGame.getState();
+    expect(s.activeCurses).toHaveLength(1);
+    expect(s.activeCurses[0].title).toBe("Curse of the Endless Tumble");
+    expect(s.activeCurses[0].bonus?.minutes).toBe(10);
+    const conflict = useGame.getState().castCurse("cg", {});
+    expect(conflict.ok).toBe(false);
+    if (!conflict.ok) expect(conflict.error).toContain("already blocking");
+    const cid = s.activeCurses[0].id;
+    useGame.getState().claimCurseBonus(cid);
+    s = useGame.getState();
+    expect(s.bonusMinutes).toBe(10);
+    expect(s.activeCurses[0].bonus?.claimed).toBe(true);
+    useGame.getState().clearCurse(cid);
+    expect(useGame.getState().activeCurses).toHaveLength(0);
+    expect(useGame.getState().castCurse("cg", {}).ok).toBe(true);
+    spy.mockRestore();
+  });
+
+  it("power-ups: Discard 1 Draw 2, Expansion, Duplicate", () => {
+    start({}, true);
+    useGame.setState({
+      hand: [
+        { uid: "dd", defId: "power-discard1" },
+        { uid: "a", defId: "time-1" },
+        { uid: "b", defId: "time-2" },
+      ],
+      deck: ["time-5", "time-4", ...useGame.getState().deck],
+    });
+    expect(useGame.getState().playDiscardDraw("dd", [])).toBe(false);
+    expect(useGame.getState().playDiscardDraw("dd", ["a"])).toBe(true);
+    let s = useGame.getState();
+    expect(s.hand).toHaveLength(3);
+    expect(s.hand[0].uid).toBe("b");
+    expect(s.hand.map((c) => c.defId)).toEqual(["time-2", "time-5", "time-4"]);
+    expect(s.discard).toEqual(expect.arrayContaining(["power-discard1", "time-1"]));
+
+    useGame.setState({ hand: [{ uid: "ex", defId: "power-expand" }], deck: ["time-3", ...s.deck] });
+    expect(useGame.getState().playExpand("ex")).toBe(true);
+    s = useGame.getState();
+    expect(s.flags.handLimitDelta).toBe(1);
+    expect(handLimitOf(s)).toBe(7);
+    expect(s.hand.map((c) => c.defId)).toEqual(["time-3"]);
+
+    useGame.setState({
+      hand: [
+        { uid: "dup", defId: "power-duplicate" },
+        { uid: "tb", defId: "time-3" },
+      ],
+    });
+    expect(useGame.getState().playDuplicate("dup", "tb")).toBe(true);
+    s = useGame.getState();
+    expect(s.hand).toHaveLength(2);
+    expect(s.hand.find((c) => c.uid === "dup")).toMatchObject({ defId: "time-3", isCopy: true });
+  });
+
+  it("Move: discards the hand, pauses the clock, requires a different station, then resets stations and resumes", async () => {
+    start({}, true);
+    await askAndAnswer(def("standard", "small", "radar", "1 mi"));
+    useGame.getState().keepDraw(useGame.getState().draws[0].id, [0]);
+    expect(useGame.getState().board!.remaining).toBe(3);
+    useGame.setState({ hand: [{ uid: "mv", defId: "power-move" }, { uid: "x", defId: "time-1" }] });
+    expect(useGame.getState().playMove("mv")).toBe(true);
+    let s = useGame.getState();
+    expect(s.phase).toBe("moving");
+    expect(s.clockRunning).toBe(false);
+    expect(s.hand).toHaveLength(0);
+    expect(s.pickMode).toBe("hider");
+    expect(s.moveFromStationId).toBe("node/1");
+    expect(currentStationOf(s)?.id).toBe("node/1");
+    useGame.getState().confirmMove(); // still at old station → refused
+    expect(useGame.getState().phase).toBe("moving");
+    // Pick Near B (which was previously eliminated) → Move allows any other station
+    expect(useGame.getState().setHider({ lat: STATIONS[1].lat, lng: STATIONS[1].lng })).toBe(true);
+    expect(currentStationOf(useGame.getState())?.id).toBe("node/2");
+    useGame.getState().confirmMove();
+    s = useGame.getState();
+    expect(s.phase).toBe("seeking");
+    expect(s.board!.remaining).toBe(6);
+    expect(s.clockRunning).toBe(true);
+    expect(s.lastQuestionAt).toBeNull();
+    expect(s.moveFromStationId).toBeNull();
+    expect(currentStationOf(s)?.id).toBe("node/2");
+  });
+
+  it("station snapping during normal play only picks stations that are still possible", async () => {
+    start({}, true);
+    await askAndAnswer(def("standard", "small", "radar", "1 mi")); // keeps Near A/B/C, chops Far A/B/C
+    useGame.getState().keepDraw(useGame.getState().draws[0].id, []);
+    expect(useGame.getState().setHider({ lat: STATIONS[4].lat, lng: STATIONS[4].lng })).toBe(true); // aim at Far B
+    expect(currentStationOf(useGame.getState())?.id).toBe("node/2"); // snapped to Near B (closest remaining)
+    useGame.getState().setHider({ lat: STATIONS[3].lat, lng: STATIONS[3].lng }); // aim at chopped Far A
+    expect(["node/1", "node/2", "node/3"]).toContain(currentStationOf(useGame.getState())?.id);
+  });
+});
+
+describe("scoring & leaderboard", () => {
+  it("adds clock + curse bonuses + hand time bonuses, with unused Duplicates copying the best time bonus", () => {
+    start();
+    useGame.getState().pauseClock();
+    useGame.setState({
+      elapsedSec: 3600,
+      bonusMinutes: 30,
+      hand: [
+        { uid: "a", defId: "time-2" }, // 4 min (small)
+        { uid: "b", defId: "time-3" }, // 6 min
+        { uid: "c", defId: "power-duplicate" }, // copies 6 → +6
+        { uid: "d", defId: "power-veto" },
+        { uid: "e", defId: "c-cairn" },
+      ],
+    });
+    useGame.getState().endRound("found");
+    const s = useGame.getState();
+    expect(s.phase).toBe("ended");
+    expect(s.clockRunning).toBe(false);
+    expect(s.endModalOpen).toBe(true);
+    const r = s.lastResult!;
+    expect(r.baseSec).toBe(3600);
+    expect(r.curseBonusMin).toBe(30);
+    expect(r.cardBonusMin).toBe(16);
+    expect(r.totalSec).toBe(3600 + 30 * 60 + 16 * 60);
+    expect(s.leaderboard).toHaveLength(1);
+    useGame.getState().endRound("gaveup");
+    expect(useGame.getState().leaderboard).toHaveLength(1);
+  });
+
+  it("ranks rounds and only counts time bonuses still in hand", () => {
+    start();
+    useGame.getState().pauseClock();
+    useGame.setState({ elapsedSec: 600, hand: [{ uid: "a", defId: "time-5" }, { uid: "b", defId: "c-cairn" }] });
+    useGame.getState().endRound("found");
+    const first = useGame.getState().lastResult!;
+    expect(first.cardBonusMin).toBe(12); // time-5 is worth 12 in a small game
+    useGame.getState().resetToSetup();
+    start();
+    useGame.getState().pauseClock();
+    useGame.setState({ elapsedSec: 300, hand: [{ uid: "a", defId: "time-5" }, { uid: "b", defId: "c-cairn" }] });
+    useGame.getState().discardHandCard("a");
+    useGame.getState().endRound("gaveup");
+    const second = useGame.getState().lastResult!;
+    expect(second.cardBonusMin).toBe(0);
+    expect(second.totalSec).toBe(300);
+    expect(useGame.getState().leaderboard).toHaveLength(2);
+    const sorted = [...useGame.getState().leaderboard].sort((a, b) => b.totalSec - a.totalSec);
+    expect(sorted[0].id).toBe(first.id);
+    expect(sorted[1].id).toBe(second.id);
+  });
+
+  it("getElapsedSec extrapolates a running clock and freezes it once paused", () => {
+    const started = Date.now() - 5000;
+    const e = getElapsedSec({ elapsedSec: 10, clockRunning: true, clockStartedAt: started });
+    expect(e).toBeGreaterThanOrEqual(14.9);
+    expect(e).toBeLessThan(15.5);
+    expect(getElapsedSec({ elapsedSec: 10, clockRunning: false, clockStartedAt: null })).toBe(10);
+  });
+
+  it("ending the round discards pending reward draws", async () => {
+    start({}, true);
+    await askAndAnswer(def("standard", "small", "radar", "1 mi"));
+    expect(useGame.getState().draws).toHaveLength(1);
+    useGame.getState().pauseClock();
+    useGame.getState().endRound("gaveup");
+    const s = useGame.getState();
+    expect(s.draws).toHaveLength(0);
+    expect(s.phase).toBe("ended");
+    expect(s.lastResult?.hand).toHaveLength(0);
+  });
+});

@@ -1,0 +1,1347 @@
+import { create } from "zustand";
+import { createJSONStorage, persist, type StateStorage } from "zustand/middleware";
+import type {
+  ActiveCurse,
+  AnswerComputation,
+  Bounds,
+  CardDef,
+  Category,
+  GameConfig,
+  HandCard,
+  LatLng,
+  Mode,
+  PendingDraw,
+  PendingQuestion,
+  Phase,
+  PoiFeature,
+  QuestionRecord,
+  Role,
+  RoundResult,
+  Toast,
+  TransitKind,
+  TransitStation,
+} from "./types";
+import { matchesTransitTypes, normalizeTransitTypes } from "./data/transit";
+import { boundaryBounds, padBounds, pointInBoundary } from "./lib/boundary";
+import {
+  HAND_LIMIT,
+  boundsFor,
+  countCells,
+  decodeMask,
+  encodeMask,
+  formatClock,
+  haversineMeters,
+  inCircle,
+  shuffle,
+  uid,
+} from "./lib/geo";
+import {
+  buildDeck,
+  cardText,
+  getCard,
+  minutesValue,
+} from "./data/cards";
+import {
+  CATEGORY_META,
+  categoryOrder,
+  distanceForDef,
+  findDef,
+  getDefsFor,
+  askKeyFor,
+} from "./data/questions";
+import { computeAnswer, rewardFor } from "./lib/solver";
+import { pendingFromReplacement } from "./lib/pending";
+
+export interface BoardState {
+  /** Square bounding box around the circular board (used by overlays and map fit). */
+  bounds: Bounds;
+  /** Transit stations inside the circular board. */
+  stations: TransitStation[];
+  /** Base64 bytes, one per station: 1 = still possible, 0 = chopped. */
+  mask: string;
+  /** Number of possible stations remaining. */
+  remaining: number;
+  /** Total number of stations inside the board. */
+  total: number;
+}
+
+export interface MapPreview {
+  kind: "radar" | "thermo" | "poi";
+  center?: LatLng;
+  radiusM?: number;
+  from?: LatLng;
+  to?: LatLng;
+  pois?: PoiFeature[];
+  poisTruncated?: boolean;
+}
+
+export interface Flags {
+  handLimitDelta: number;
+  freeNextQuestion: boolean;
+}
+
+export interface CastOptions {
+  costCards?: string[];
+  banCategory?: Category;
+}
+
+export type CastResult =
+  | { ok: true; title: string; cast: boolean; rolled?: number; safe?: boolean }
+  | { ok: false; error: string };
+
+interface PersistedState {
+  screen: "setup" | "game";
+  config: GameConfig | null;
+  phase: Phase;
+  role: Role;
+  autoAnswer: boolean;
+  board: BoardState | null;
+  seeker: LatLng;
+  hider: LatLng;
+  lastQuestionAt: LatLng | null;
+  pendingQuestion: PendingQuestion | null;
+  /** Station the hider is relocating away from during a Move. */
+  moveFromStationId: string | null;
+  draws: PendingDraw[];
+  deck: string[];
+  hand: HandCard[];
+  discard: string[];
+  activeCurses: ActiveCurse[];
+  flags: Flags;
+  bonusMinutes: number;
+  elapsedSec: number;
+  clockRunning: boolean;
+  clockStartedAt: number | null;
+  history: QuestionRecord[];
+  expertAsked: Partial<Record<Category, string[]>>;
+  leaderboard: RoundResult[];
+  roundNumber: number;
+  lastResult: RoundResult | null;
+  endModalOpen: boolean;
+  selectedCategory: Category | null;
+  selectedDefId: string | null;
+  customDistance: string;
+}
+
+export interface GameStore extends PersistedState {
+  busy: string | null;
+  pickMode: "seeker" | "hider" | null;
+  mapPreview: MapPreview | null;
+  toasts: Toast[];
+
+  newGame: (config: GameConfig, autoAnswer?: boolean, stations?: TransitStation[]) => boolean;
+  resetToSetup: () => void;
+  setRole: (role: Role) => void;
+  setAutoAnswer: (v: boolean) => void;
+  setPickMode: (m: "seeker" | "hider" | null) => void;
+  selectCategory: (cat: Category) => void;
+  selectDef: (id: string | null) => void;
+  setCustomDistance: (v: string) => void;
+  setMapPreview: (p: MapPreview | null) => void;
+  setSeeker: (p: LatLng) => void;
+  setHider: (p: LatLng) => boolean;
+  askQuestion: (pq: PendingQuestion) => void;
+  answerPending: (override?: string) => Promise<boolean>;
+  vetoPending: () => boolean;
+  randomizePending: () => boolean;
+  keepDraw: (drawId: string, selected: number[]) => boolean;
+  discardHandCard: (uid: string) => void;
+  playExpand: (uid: string) => boolean;
+  playDiscardDraw: (uid: string, discardUids: string[]) => boolean;
+  playDuplicate: (uid: string, targetUid: string) => boolean;
+  playMove: (uid: string) => boolean;
+  confirmMove: () => void;
+  castCurse: (uid: string, opts: CastOptions) => CastResult;
+  clearCurse: (id: string) => void;
+  claimCurseBonus: (id: string) => void;
+  endRound: (reason: "found" | "gaveup") => void;
+  pauseClock: () => void;
+  resumeClock: () => void;
+  closeEndModal: () => void;
+  openEndModal: () => void;
+  pushToast: (kind: Toast["kind"], title: string, message?: string) => void;
+  dismissToast: (id: number) => void;
+}
+
+const DEFAULT_SEEKER: LatLng = { lat: 37.7749, lng: -122.4194 };
+const DEFAULT_HIDER: LatLng = { lat: 37.779, lng: -122.411 };
+
+function initialPersisted(): PersistedState {
+  return {
+    screen: "setup",
+    config: null,
+    phase: "seeking",
+    role: "seeker",
+    autoAnswer: true,
+    board: null,
+    seeker: DEFAULT_SEEKER,
+    hider: DEFAULT_HIDER,
+    lastQuestionAt: null,
+    pendingQuestion: null,
+    moveFromStationId: null,
+    draws: [],
+    deck: [],
+    hand: [],
+    discard: [],
+    activeCurses: [],
+    flags: { handLimitDelta: 0, freeNextQuestion: false },
+    bonusMinutes: 0,
+    elapsedSec: 0,
+    clockRunning: false,
+    clockStartedAt: null,
+    history: [],
+    expertAsked: {},
+    leaderboard: [],
+    roundNumber: 1,
+    lastResult: null,
+    endModalOpen: false,
+    selectedCategory: null,
+    selectedDefId: null,
+    customDistance: "1",
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Derived helpers (pure, exported for UI & tests)
+// ---------------------------------------------------------------------------
+export function getElapsedSec(s: Pick<PersistedState, "elapsedSec" | "clockRunning" | "clockStartedAt">): number {
+  const running = s.clockRunning && s.clockStartedAt ? Math.max(0, (Date.now() - s.clockStartedAt) / 1000) : 0;
+  return s.elapsedSec + running;
+}
+
+export function stationIndexForPoint(stations: TransitStation[], p: LatLng, toleranceM = 8): number {
+  let best = -1;
+  let bestD = toleranceM;
+  for (let i = 0; i < stations.length; i++) {
+    const d = haversineMeters(stations[i], p);
+    if (d <= bestD) {
+      bestD = d;
+      best = i;
+    }
+  }
+  return best;
+}
+
+export function currentStationOf(s: Pick<PersistedState, "board" | "hider">): TransitStation | null {
+  if (!s.board) return null;
+  const idx = stationIndexForPoint(s.board.stations, s.hider);
+  return idx >= 0 ? s.board.stations[idx] : null;
+}
+
+export function nearestStationTo<T extends { lat: number; lng: number }>(stations: T[], p: LatLng, excludeId?: string): T | null {
+  let best: T | null = null;
+  let bestD = Infinity;
+  for (const st of stations) {
+    if (excludeId && (st as { id?: string }).id === excludeId) continue;
+    const d = haversineMeters(st, p);
+    if (d < bestD) {
+      bestD = d;
+      best = st;
+    }
+  }
+  return best;
+}
+
+export function handLimitOf(s: Pick<PersistedState, "flags">): number {
+  return Math.max(1, HAND_LIMIT + s.flags.handLimitDelta);
+}
+
+export function categoriesFor(mode: Mode, size: GameConfig["size"]): Category[] {
+  return categoryOrder(mode).filter((c) => getDefsFor(mode, size, c).length > 0);
+}
+
+export function bannedCategoriesOf(s: Pick<PersistedState, "activeCurses">): Set<Category> {
+  const out = new Set<Category>();
+  for (const c of s.activeCurses) {
+    if ((c.special === "drained-brain" || c.special === "spotty-memory") && c.category) out.add(c.category);
+  }
+  return out;
+}
+
+export function blockingCurseOf(s: Pick<PersistedState, "activeCurses">): ActiveCurse | null {
+  return s.activeCurses.find((c) => c.block !== "none") ?? null;
+}
+
+export function activeSpecial(s: Pick<PersistedState, "activeCurses">, special: ActiveCurse["special"]): ActiveCurse | null {
+  return s.activeCurses.find((c) => c.special === special) ?? null;
+}
+
+/** Questions already answered in the current Expert category cycle. */
+export function expertAskedInCycle(
+  s: Pick<PersistedState, "config" | "expertAsked">,
+  category: Category,
+): Set<string> {
+  if (!s.config || s.config.mode !== "expert") return new Set();
+  const defs = getDefsFor("expert", s.config.size, category).map((d) => d.id);
+  const list = s.expertAsked[category] ?? [];
+  const complete = defs.length > 0 && defs.every((id) => list.includes(id));
+  return new Set(complete ? [] : list);
+}
+
+export function askBlockReason(s: PersistedState): string | null {
+  if (s.screen !== "game" || !s.config) return "No game in progress.";
+  if (s.phase === "moving") return "The hider is relocating — questions are paused.";
+  if (s.phase === "ended") return "This round has ended.";
+  if (s.pendingQuestion) return "The hider hasn't answered the last question yet.";
+  if (s.draws.length > 0) return "Finish the reward draw first.";
+  const blocking = blockingCurseOf(s);
+  if (blocking) return `${blocking.title} is blocking questions until the hider clears it.`;
+  if (s.hand.length > handLimitOf(s)) {
+    return `The hider is over their hand limit (${s.hand.length}/${handLimitOf(s)}) and must discard first.`;
+  }
+  return null;
+}
+
+export function scoreRound(s: PersistedState): { baseSec: number; curseBonusMin: number; cardBonusMin: number; totalSec: number } {
+  if (!s.config) return { baseSec: 0, curseBonusMin: 0, cardBonusMin: 0, totalSec: 0 };
+  const size = s.config.size;
+  let sum = 0;
+  let maxTime = 0;
+  for (const c of s.hand) {
+    const def = getCard(c.defId);
+    if (def.kind === "time") {
+      const m = minutesValue(def, size);
+      sum += m;
+      maxTime = Math.max(maxTime, m);
+    }
+  }
+  for (const c of s.hand) {
+    const def = getCard(c.defId);
+    if (def.kind === "powerup" && def.power === "duplicate") sum += maxTime;
+  }
+  const baseSec = Math.floor(getElapsedSec(s));
+  const curseBonusMin = s.bonusMinutes;
+  return { baseSec, curseBonusMin, cardBonusMin: sum, totalSec: baseSec + curseBonusMin * 60 + sum * 60 };
+}
+
+function drawFrom(
+  deckIn: string[],
+  discardIn: string[],
+  n: number,
+  allowedKinds?: Array<"time" | "powerup" | "curse">,
+): { drawn: string[]; deck: string[]; discard: string[] } {
+  const deck = [...deckIn];
+  let discard = [...discardIn];
+  const drawn: string[] = [];
+  const allowed = (id: string) => !allowedKinds || allowedKinds.includes(getCard(id).kind);
+  let guard = 0;
+  while (drawn.length < n && guard++ < 5000) {
+    if (!deck.length) {
+      const pool = allowedKinds ? discard.filter(allowed) : discard;
+      if (!pool.length) break;
+      deck.push(...shuffle(pool, Math.random));
+      discard = [];
+    }
+    const id = deck.shift()!;
+    if (!allowed(id)) {
+      // Under Sandman, non-time cards are removed for the rest of the round.
+      if (!allowedKinds) discard.push(id);
+      continue;
+    }
+    drawn.push(id);
+  }
+  return { drawn, deck, discard };
+}
+
+function fail(error: string): CastResult {
+  return { ok: false, error };
+}
+
+let resolving = false;
+let toastSeq = 1;
+
+// Browser storage persists between visits; Node tests fall back to an in-memory store.
+const memoryStore = new Map<string, string>();
+const fallbackStorage: StateStorage = {
+  getItem: (name) => memoryStore.get(name) ?? null,
+  setItem: (name, value) => {
+    memoryStore.set(name, value);
+  },
+  removeItem: (name) => {
+    memoryStore.delete(name);
+  },
+};
+
+// ---------------------------------------------------------------------------
+// Store
+// ---------------------------------------------------------------------------
+export const useGame = create<GameStore>()(
+  persist(
+    (set, get) => ({
+      ...initialPersisted(),
+      busy: null,
+      pickMode: null,
+      mapPreview: null,
+      toasts: [],
+
+      newGame: (config, autoAnswer = true, stations = []) => {
+        const transitTypes = normalizeTransitTypes(config.transitTypes);
+        const hasBoundary = !!config.boundary?.length;
+        const inside = stations.filter(
+          (s) => (hasBoundary ? pointInBoundary(config.boundary!, s) : inCircle(config.center, config.radiusKm, s)) && matchesTransitTypes(s.kind, transitTypes),
+        );
+        if (!inside.length) {
+          get().pushToast(
+            "error",
+            hasBoundary ? "No stations of the selected transit types in this city" : transitTypes.length && stations.length ? "No stations of the selected transit types" : "No transit stations inside the board",
+            hasBoundary
+              ? "Pick another city, switch to a circular board, or enable more transit types (trains, metro, trams, buses, ferries…)."
+              : "Move or enlarge the circle, or enable more transit types (trains, metro, trams, buses, ferries…).",
+          );
+          return false;
+        }
+        const bounds = hasBoundary ? config.boundaryBounds ?? padBounds(boundaryBounds(config.boundary!)) : boundsFor(config.center, config.radiusKm);
+        const total = inside.length;
+        const cells = new Uint8Array(total).fill(1);
+        const built = buildDeck(config.mode);
+        const hand: HandCard[] = built.startingVeto ? [{ uid: uid("c"), defId: "power-veto" }] : [];
+        const hiderStation = nearestStationTo(inside, config.hiderStart) ?? inside[0];
+        set({
+          screen: "game",
+          config: { ...config, transitTypes },
+          phase: "seeking",
+          role: "seeker",
+          autoAnswer,
+          board: {
+            bounds,
+            stations: inside,
+            mask: encodeMask(cells),
+            remaining: total,
+            total,
+          },
+          seeker: { ...config.seekerStart },
+          hider: { lat: hiderStation.lat, lng: hiderStation.lng },
+          lastQuestionAt: null,
+          pendingQuestion: null,
+          moveFromStationId: null,
+          draws: [],
+          deck: built.deck,
+          hand,
+          discard: [],
+          activeCurses: [],
+          flags: { handLimitDelta: 0, freeNextQuestion: false },
+          bonusMinutes: 0,
+          elapsedSec: 0,
+          clockRunning: true,
+          clockStartedAt: Date.now(),
+          history: [],
+          expertAsked: {},
+          roundNumber: get().leaderboard.length + 1,
+          lastResult: null,
+          endModalOpen: false,
+          selectedCategory: categoryOrder(config.mode)[0],
+          selectedDefId: null,
+          customDistance: config.units === "metric" ? "2" : "1",
+          busy: null,
+          pickMode: null,
+          mapPreview: null,
+        });
+        get().pushToast(
+          "success",
+          `${config.mode === "expert" ? "Expert Mode" : "Standard"} round started`,
+          `${total} possible transit station${total === 1 ? "" : "s"}. ` +
+            (config.mode === "expert"
+              ? "You begin with a Veto in hand. Wrong yes/no guesses pay the hider double."
+              : "The seekers' clock is running. Ask your first question!"),
+        );
+        return true;
+      },
+
+      resetToSetup: () => {
+        set({
+          screen: "setup",
+          pendingQuestion: null,
+          draws: [],
+          clockRunning: false,
+          clockStartedAt: null,
+          endModalOpen: false,
+          selectedDefId: null,
+          busy: null,
+          pickMode: null,
+          mapPreview: null,
+        });
+      },
+
+      setRole: (role) => set({ role, pickMode: null }),
+      setAutoAnswer: (v) => set({ autoAnswer: v }),
+      setPickMode: (m) => set({ pickMode: m }),
+      selectCategory: (cat) => set({ selectedCategory: cat, selectedDefId: null }),
+      selectDef: (id) => set({ selectedDefId: id, mapPreview: null }),
+      setCustomDistance: (v) => set({ customDistance: v }),
+      setMapPreview: (p) => set({ mapPreview: p }),
+
+      setSeeker: (p) => set({ seeker: { lat: p.lat, lng: p.lng } }),
+
+      setHider: (p) => {
+        const s = get();
+        if (!s.board) return false;
+        const mask = decodeMask(s.board.mask);
+        // Normal play: the hideout must be one of the remaining possible stations.
+        // During Move: any station except the one being left (if there is another).
+        let pool: TransitStation[];
+        if (s.phase === "moving") {
+          const others = s.board.stations.filter((st) => st.id !== s.moveFromStationId);
+          pool = others.length ? others : s.board.stations;
+        } else if (s.phase === "ended") {
+          pool = s.board.stations;
+        } else {
+          pool = s.board.stations.filter((_st, i) => mask[i] === 1);
+        }
+        if (!pool.length) {
+          get().pushToast("error", "No stations available");
+          return false;
+        }
+        const nearest = nearestStationTo(pool, p);
+        if (!nearest) return false;
+        set({ hider: { lat: nearest.lat, lng: nearest.lng } });
+        return true;
+      },
+
+      askQuestion: (pq) => {
+        set({
+          pendingQuestion: pq,
+          selectedDefId: null,
+          mapPreview: null,
+          pickMode: null,
+        });
+      },
+
+      answerPending: async (override) => {
+        if (resolving) return false;
+        const s = get();
+        const pq = s.pendingQuestion;
+        const board = s.board;
+        const cfg = s.config;
+        if (!pq || !board || !cfg) return false;
+        if (s.draws.length > 0) {
+          get().pushToast("error", "Finish the reward draw first");
+          return false;
+        }
+        resolving = true;
+        set({
+          busy:
+            pq.kind === "weather"
+              ? "Reading the weather across the board…"
+              : pq.kind === "admin-match"
+                ? "Looking up administrative boundaries…"
+                : pq.kind.startsWith("poi") || pq.kind === "tentacle"
+                  ? "Checking the map data…"
+                  : "Checking the hider's spot…",
+        });
+        try {
+          const computed: AnswerComputation = await computeAnswer(
+            pq,
+            {
+              bounds: board.bounds,
+              hider: get().hider,
+              units: cfg.units,
+              mode: cfg.mode,
+              size: cfg.size,
+              stations: board.stations,
+            },
+            override,
+          );
+          const cur = get();
+          if (!cur.pendingQuestion || cur.pendingQuestion.id !== pq.id) return false;
+          const curBoard = cur.board!;
+          const maskBytes = decodeMask(curBoard.mask);
+          const hIdx = stationIndexForPoint(curBoard.stations, cur.hider);
+          const hWasAlive = hIdx >= 0 && maskBytes[hIdx] === 1;
+          let eliminated = 0;
+          for (let i = 0; i < curBoard.stations.length; i++) {
+            if (maskBytes[i] && !computed.keep(curBoard.stations[i].lat, curBoard.stations[i].lng, i)) {
+              maskBytes[i] = 0;
+              eliminated++;
+            }
+          }
+          // The hider's actual station can never be eliminated by a truthful answer.
+          if (hWasAlive && maskBytes[hIdx] === 0) {
+            maskBytes[hIdx] = 1;
+            eliminated--;
+          }
+          const remaining = curBoard.remaining - eliminated;
+
+          const active = cur.activeCurses.map((c) => ({ ...c }));
+          const flags = { ...cur.flags };
+          const onlyTime = active.some((c) => c.special === "sandman");
+          const unlimited = active.some((c) => c.special === "pocketwatch");
+          const reward = rewardFor(pq, cfg.mode, computed);
+          const instances = cfg.mode === "expert" ? 1 : Math.max(1, pq.repeatCount + 1);
+          let deck = [...cur.deck];
+          let discard = [...cur.discard];
+          const draws = [...cur.draws];
+          let totalDrawn = 0;
+          let nominalKeep = 0;
+          let freeQuestionUsed = false;
+
+          if (flags.freeNextQuestion) {
+            flags.freeNextQuestion = false;
+            freeQuestionUsed = true;
+          } else {
+            for (let k = 0; k < instances; k++) {
+              let extra = 0;
+              const ovIdx = active.findIndex((c) => c.special === "overflowing-chalice" && (c.charges ?? 0) > 0);
+              if (ovIdx >= 0) {
+                extra = 1;
+                active[ovIdx] = { ...active[ovIdx], charges: (active[ovIdx].charges ?? 1) - 1 };
+                if ((active[ovIdx].charges ?? 0) <= 0) active.splice(ovIdx, 1);
+              }
+              const n = reward.draw + extra;
+              if (n <= 0) continue;
+              const res = drawFrom(deck, discard, n, onlyTime ? ["time"] : undefined);
+              deck = res.deck;
+              discard = res.discard;
+              totalDrawn += res.drawn.length;
+              nominalKeep += Math.min(reward.keep, res.drawn.length);
+              if (res.drawn.length > 0) {
+                draws.push({
+                  id: uid("draw"),
+                  cards: res.drawn,
+                  keep: reward.keep,
+                  allowedKeepKinds: onlyTime ? ["time"] : undefined,
+                  allowUnlimitedTimeBonuses: unlimited,
+                  source: `${pq.icon} ${pq.label}`,
+                  rewardIndex: k + 1,
+                  rewardTotal: instances,
+                });
+              }
+            }
+          }
+
+          const expertAsked = { ...cur.expertAsked };
+          if (cfg.mode === "expert") {
+            const catDefs = getDefsFor("expert", cfg.size, pq.category).map((d) => d.id);
+            let list = [...(expertAsked[pq.category] ?? [])];
+            const complete = catDefs.length > 0 && catDefs.every((id) => list.includes(id));
+            if (complete) list = [];
+            if (!list.includes(pq.defId)) list.push(pq.defId);
+            expertAsked[pq.category] = list;
+          }
+
+          let nextActive = active;
+          if (active.some((c) => c.special === "spotty-memory")) {
+            const cats = categoriesFor(cfg.mode, cfg.size);
+            const choices = cats.filter((c) => c !== pq.category);
+            const pick = choices.length ? choices[Math.floor(Math.random() * choices.length)] : cats[0];
+            nextActive = active.map((c) =>
+              c.special === "spotty-memory"
+                ? { ...c, category: pick, text: `Disabled category: ${CATEGORY_META[pick].label}. Rerolls after every answered question.` }
+                : c,
+            );
+          }
+
+          const detailParts = [computed.detail, computed.dataNote].filter(Boolean);
+          if (freeQuestionUsed) detailParts.push("Curse of the Impressionable Consumer: this question was free.");
+          const record: QuestionRecord = {
+            id: uid("rec"),
+            category: pq.category,
+            kind: pq.kind,
+            icon: pq.icon,
+            prompt: pq.prompt,
+            shortLabel: pq.label,
+            askKey: pq.askKey,
+            status: "answered",
+            answer: computed.answer,
+            answerLabel: computed.label,
+            detail: detailParts.join(" "),
+            eliminated,
+            remainingBefore: curBoard.remaining,
+            remainingAfter: remaining,
+            reward: totalDrawn > 0 || nominalKeep > 0 ? { draw: totalDrawn, keep: nominalKeep } : null,
+            atSec: Math.floor(getElapsedSec(cur)),
+          };
+
+          set({
+            board: { ...curBoard, mask: encodeMask(maskBytes), remaining },
+            pendingQuestion: null,
+            draws,
+            deck,
+            discard,
+            activeCurses: nextActive,
+            flags,
+            expertAsked,
+            lastQuestionAt: { ...pq.at },
+            history: [...cur.history, record],
+            selectedDefId: null,
+            busy: null,
+            ...(draws.length > 0 && cur.autoAnswer ? { role: "hider" as Role } : {}),
+          });
+          return true;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : "Could not answer that question.";
+          set({ busy: null });
+          get().pushToast("error", "Couldn't auto-answer", msg);
+          return false;
+        } finally {
+          resolving = false;
+        }
+      },
+
+      vetoPending: () => {
+        const s = get();
+        const pq = s.pendingQuestion;
+        if (!pq || resolving) return false;
+        const card = s.hand.find((c) => getCard(c.defId).power === "veto");
+        if (!card) {
+          get().pushToast("error", "No Veto in hand");
+          return false;
+        }
+        const hand = s.hand.filter((c) => c.uid !== card.uid);
+        const record: QuestionRecord = {
+          id: uid("rec"),
+          category: pq.category,
+          kind: pq.kind,
+          icon: pq.icon,
+          prompt: pq.prompt,
+          shortLabel: pq.label,
+          askKey: pq.askKey,
+          status: "vetoed",
+          answer: "vetoed",
+          answerLabel: "Vetoed",
+          detail: "The hider played a Veto. No answer, no cards, no chopping." + (s.config?.mode === "expert" ? " In Expert Mode a vetoed question doesn't count toward the category cycle." : " The question still counts as asked."),
+          eliminated: 0,
+          remainingBefore: s.board?.remaining,
+          remainingAfter: s.board?.remaining,
+          reward: null,
+          atSec: Math.floor(getElapsedSec(s)),
+        };
+        set({
+          hand,
+          discard: [...s.discard, card.defId],
+          pendingQuestion: null,
+          lastQuestionAt: { ...pq.at },
+          history: [...s.history, record],
+          busy: null,
+        });
+        get().pushToast("info", "Question vetoed", "No answer, no cards — the hider burned a Veto.");
+        return true;
+      },
+
+      randomizePending: () => {
+        const s = get();
+        const pq = s.pendingQuestion;
+        const cfg = s.config;
+        if (!pq || !cfg || resolving) return false;
+        const card = s.hand.find((c) => getCard(c.defId).power === "randomize");
+        if (!card) {
+          get().pushToast("error", "No Randomize in hand");
+          return false;
+        }
+        const catDefs = getDefsFor(cfg.mode, cfg.size, pq.category).filter((d) => d.id !== pq.defId && !d.custom);
+        const askKeyMap = new Map(catDefs.map((d) => [d.id, askKeyFor(d, cfg.units)]));
+        const answeredKeys = new Set(
+          s.history.filter((h) => (h.status === "answered" || h.status === "vetoed") && h.askKey).map((h) => h.askKey!),
+        );
+        const expertSet = cfg.mode === "expert" ? expertAskedInCycle(s, pq.category) : new Set<string>();
+        const travelOK = (d: (typeof catDefs)[number]) => {
+          if (d.kind !== "thermometer" || !pq.from) return true;
+          const distVal = distanceForDef(d, cfg.units);
+          if (!distVal) return true;
+          return haversineMeters(pq.at, pq.from) >= distVal.meters - 1;
+        };
+        const valid = catDefs.filter(travelOK);
+        const unasked = valid.filter((d) => {
+          if (cfg.mode === "expert") return !expertSet.has(d.id);
+          const key = askKeyMap.get(d.id) ?? d.id;
+          return !answeredKeys.has(key);
+        });
+        const pool = unasked.length ? unasked : [];
+        if (!pool.length) {
+          get().pushToast("error", "Nothing to randomize into", `There are no unasked ${CATEGORY_META[pq.category].label} questions left that fit this spot.`);
+          return false;
+        }
+        const def = pool[Math.floor(Math.random() * pool.length)];
+        const replacement = pendingFromReplacement(pq, def, {
+          config: cfg,
+          seeker: s.seeker,
+          lastQuestionAt: s.lastQuestionAt,
+          history: s.history,
+          expertAsked: s.expertAsked,
+        });
+        const record: QuestionRecord = {
+          id: uid("rec"),
+          category: pq.category,
+          kind: pq.kind,
+          icon: "🔀",
+          prompt: pq.prompt,
+          shortLabel: pq.label,
+          askKey: pq.askKey,
+          status: "randomized",
+          answer: "randomized",
+          answerLabel: "Randomized",
+          detail: `The hider played Randomize. New question: ${replacement.prompt}`,
+          eliminated: 0,
+          remainingBefore: s.board?.remaining,
+          remainingAfter: s.board?.remaining,
+          reward: null,
+          atSec: Math.floor(getElapsedSec(s)),
+        };
+        set({
+          hand: s.hand.filter((c) => c.uid !== card.uid),
+          discard: [...s.discard, card.defId],
+          pendingQuestion: replacement,
+          history: [...s.history, record],
+          busy: null,
+        });
+        get().pushToast("info", "Randomized!", replacement.prompt);
+        return true;
+      },
+
+      keepDraw: (drawId, selected) => {
+        const s = get();
+        const draw = s.draws[0];
+        if (!draw || draw.id !== drawId) return false;
+        const uniq = [...new Set(selected)].filter((i) => i >= 0 && i < draw.cards.length).sort((a, b) => a - b);
+        const capacity = handLimitOf(s) - s.hand.length;
+        if (uniq.length > capacity) {
+          get().pushToast("error", "Hand is full", `Discard ${uniq.length - Math.max(0, capacity)} card${uniq.length - Math.max(0, capacity) > 1 ? "s" : ""} from your hand first.`);
+          return false;
+        }
+        const defs = draw.cards.map(getCard);
+        const required = Math.min(draw.keep, draw.cards.length);
+        if (draw.allowUnlimitedTimeBonuses) {
+          const timeCount = uniq.filter((i) => defs[i].kind === "time").length;
+          const otherCount = uniq.length - timeCount;
+          const used = (timeCount > 0 ? 1 : 0) + otherCount;
+          // Keeping zero cards is always allowed; keeping more only if they fit the keep slots.
+          if (used > draw.keep) {
+            get().pushToast("error", "Too many cards kept", `Pocketwatch lets any number of time bonuses count as 1 card kept. With ${draw.keep} keep slot${draw.keep > 1 ? "s" : ""}, select time bonuses plus at most ${Math.max(0, draw.keep - 1)} other card${draw.keep - 1 === 1 ? "" : "s"}.`);
+            return false;
+          }
+        } else if (uniq.length > required) {
+          get().pushToast("error", "Too many cards kept", `You may keep up to ${required} of the ${draw.cards.length} drawn cards — or none at all.`);
+          return false;
+        }
+        const picked = new Set(uniq);
+        const kept = draw.cards.filter((_, i) => picked.has(i));
+        const rest = draw.cards.filter((_, i) => !picked.has(i));
+        const draws = s.draws.slice(1);
+        set({
+          hand: [...s.hand, ...kept.map((defId) => ({ uid: uid("c"), defId }))],
+          draws,
+          discard: [...s.discard, ...rest],
+          ...(draws.length === 0 && s.autoAnswer ? { role: "seeker" as Role } : {}),
+        });
+        return true;
+      },
+
+      discardHandCard: (cardUid) => {
+        const s = get();
+        const card = s.hand.find((c) => c.uid === cardUid);
+        if (!card) return;
+        set({
+          hand: s.hand.filter((c) => c.uid !== cardUid),
+          discard: [...s.discard, card.defId],
+        });
+      },
+
+      playExpand: (cardUid) => {
+        const s = get();
+        const card = s.hand.find((c) => c.uid === cardUid);
+        const def = card ? getCard(card.defId) : null;
+        if (!card || !def || def.power !== "expand") return false;
+        const onlyTime = s.activeCurses.some((c) => c.special === "sandman");
+        const res = drawFrom(s.deck, s.discard, 1, onlyTime ? ["time"] : undefined);
+        const hand = [...s.hand.filter((c) => c.uid !== cardUid), ...res.drawn.map((defId) => ({ uid: uid("c"), defId }))];
+        set({
+          hand,
+          deck: res.deck,
+          discard: [...res.discard, card.defId],
+          flags: { ...s.flags, handLimitDelta: s.flags.handLimitDelta + 1 },
+        });
+        get().pushToast("success", "Hand expanded", `Drew ${res.drawn.length ? getCard(res.drawn[0]).title : "no card"} and raised your hand limit to ${handLimitOf(get())}.`);
+        return true;
+      },
+
+      playDiscardDraw: (cardUid, discardUids) => {
+        const s = get();
+        const card = s.hand.find((c) => c.uid === cardUid);
+        const def = card ? getCard(card.defId) : null;
+        if (!card || !def || def.power !== "discard-draw" || !def.powerDraw) return false;
+        const uniq = [...new Set(discardUids)].filter((u) => u !== cardUid);
+        if (uniq.length !== def.powerDraw.discard) {
+          get().pushToast("error", "Pick the right number of cards to discard");
+          return false;
+        }
+        const costCards = uniq.map((u) => s.hand.find((c) => c.uid === u)).filter(Boolean) as HandCard[];
+        if (costCards.length !== def.powerDraw.discard) {
+          get().pushToast("error", "Those cards aren't in your hand");
+          return false;
+        }
+        const onlyTime = s.activeCurses.some((c) => c.special === "sandman");
+        const res = drawFrom(s.deck, s.discard, def.powerDraw.draw, onlyTime ? ["time"] : undefined);
+        const costSet = new Set(uniq);
+        const hand = [...s.hand.filter((c) => c.uid !== cardUid && !costSet.has(c.uid)), ...res.drawn.map((defId) => ({ uid: uid("c"), defId }))];
+        set({
+          hand,
+          deck: res.deck,
+          discard: [...res.discard, def.id, ...costCards.map((c) => c.defId)],
+        });
+        get().pushToast("success", `${def.title} played`, `Drew ${res.drawn.length} new card${res.drawn.length === 1 ? "" : "s"}.`);
+        return true;
+      },
+
+      playDuplicate: (cardUid, targetUid) => {
+        const s = get();
+        const dup = s.hand.find((c) => c.uid === cardUid);
+        const target = s.hand.find((c) => c.uid === targetUid);
+        if (!dup || !target || dup.uid === target.uid) return false;
+        if (getCard(dup.defId).power !== "duplicate") return false;
+        const targetDef = getCard(target.defId);
+        if (targetDef.power === "duplicate") {
+          get().pushToast("error", "Pick another card", "Duplicate can't copy another Duplicate.");
+          return false;
+        }
+        set({
+          hand: s.hand.map((c) => (c.uid === cardUid ? { ...c, defId: target.defId, isCopy: true } : c)),
+        });
+        get().pushToast("success", "Duplicate played", `Your Duplicate is now ${targetDef.title}.`);
+        return true;
+      },
+
+      playMove: (cardUid) => {
+        const s = get();
+        if (!s.config) return false;
+        if (s.phase !== "seeking") {
+          get().pushToast("error", "Can't play Move right now");
+          return false;
+        }
+        if (s.pendingQuestion) {
+          get().pushToast("error", "Answer the open question first", "Move can be played once the pending question is resolved.");
+          return false;
+        }
+        if (s.draws.length > 0) {
+          get().pushToast("error", "Finish the reward draw first");
+          return false;
+        }
+        const card = s.hand.find((c) => c.uid === cardUid);
+        const def = card ? getCard(card.defId) : null;
+        if (!card || !def || def.power !== "move") return false;
+        const pausedAt = Math.floor(getElapsedSec(s));
+        const moveVals = def.values?.[0];
+        const moveMinutes = Array.isArray(moveVals) ? moveVals[{ small: 0, medium: 1, large: 2 }[s.config.size]] : 10;
+        const fromStation = currentStationOf(s);
+        const fromStationId = fromStation?.id ?? null;
+        const record: QuestionRecord = {
+          id: uid("rec"),
+          category: "system",
+          kind: "system",
+          icon: "🚚",
+          prompt: "Move — the hider is relocating",
+          shortLabel: "Move",
+          status: "move",
+          answerLabel: "Relocating",
+          detail: `The hider played Move, discarded their hand and paused the clock. Move mode gives ${moveMinutes} minutes in real Hide + Seek. Pick a different station inside the board, then confirm to reset the board and resume.`,
+          eliminated: 0,
+          atSec: pausedAt,
+        };
+        set({
+          hand: [],
+          discard: [...s.discard, ...s.hand.map((c) => c.defId)],
+          pendingQuestion: null,
+          draws: [],
+          elapsedSec: pausedAt,
+          clockRunning: false,
+          clockStartedAt: null,
+          phase: "moving",
+          role: "hider",
+          moveFromStationId: fromStationId,
+          selectedDefId: null,
+          mapPreview: null,
+          pickMode: "hider",
+          history: [...s.history, record],
+        });
+        get().pushToast("info", "Move played", "Clock paused. Click a different station on the map, then confirm the move.");
+        return true;
+      },
+
+      confirmMove: () => {
+        const s = get();
+        if (s.phase !== "moving" || !s.board || !s.config) return;
+        const current = currentStationOf(s);
+        if (s.board.stations.length > 1 && s.moveFromStationId && current?.id === s.moveFromStationId) {
+          get().pushToast("error", "Pick a different station", "Click another transit station on the map (or use the Pick button) before confirming your Move.");
+          return;
+        }
+        const total = s.board.total;
+        const cells = new Uint8Array(total).fill(1);
+        const record: QuestionRecord = {
+          id: uid("rec"),
+          category: "system",
+          kind: "system",
+          icon: "🗺️",
+          prompt: "New hideout set — board reset",
+          shortLabel: "Move complete",
+          status: "info",
+          answerLabel: "Board 100%",
+          detail: "All old board chops were cleared and the new station is set. The seekers' clock has resumed.",
+          eliminated: 0,
+          remainingBefore: s.board.remaining,
+          remainingAfter: total,
+          atSec: s.elapsedSec,
+        };
+        set({
+          board: { ...s.board, mask: encodeMask(cells), remaining: total },
+          phase: "seeking",
+          moveFromStationId: null,
+          clockRunning: true,
+          clockStartedAt: Date.now(),
+          lastQuestionAt: null,
+          pendingQuestion: null,
+          selectedDefId: null,
+          pickMode: null,
+          history: [...s.history, record],
+        });
+        get().pushToast("success", "Move complete", "The board reset to 100%. The round clock is running again.");
+      },
+
+      castCurse: (cardUid, opts) => {
+        const s = get();
+        const cfg = s.config;
+        if (!cfg) return fail("No game in progress.");
+        if (s.phase !== "seeking") return fail("Curses can only be cast during the seeking phase.");
+        const card = s.hand.find((c) => c.uid === cardUid);
+        if (!card) return fail("That card isn't in your hand.");
+        const def = getCard(card.defId);
+        const info = def.curse;
+        if (def.kind !== "curse" || !info || !def.cost) return fail("That isn't a curse card.");
+        const sizeIdx = { small: 0, medium: 1, large: 2 }[cfg.size];
+        const size = cfg.size;
+
+        if (info.block !== "none") {
+          const blocking = blockingCurseOf(s);
+          if (blocking) return fail(`“${blocking.title}” is already blocking the seekers. Finish it before casting another blocking curse.`);
+        }
+
+        const others = s.hand.filter((c) => c.uid !== cardUid);
+        let costUids: string[] = [];
+        const uniqueOpts = [...new Set(opts.costCards ?? [])].filter((u) => u !== cardUid);
+        const selectedCards = uniqueOpts.map((u) => others.find((c) => c.uid === u));
+        if (selectedCards.some((c) => !c)) return fail("Some of the selected cost cards aren't in your hand.");
+
+        let banCategory: Category | undefined;
+        let nextDelta = s.flags.handLimitDelta;
+
+        switch (def.cost.kind) {
+          case "none":
+          case "manual":
+            break;
+          case "free-question":
+            break;
+          case "roll":
+            break;
+          case "discard": {
+            if (uniqueOpts.length !== def.cost.n) return fail(`Select exactly ${def.cost.n} other card${def.cost.n > 1 ? "s" : ""} to discard.`);
+            costUids = uniqueOpts;
+            break;
+          }
+          case "discard-hand":
+            costUids = others.map((c) => c.uid);
+            break;
+          case "discard-kind": {
+            if (uniqueOpts.length !== 1) return fail(`Select one ${def.cost.cardKind === "time" ? "time bonus" : "power-up"} to discard.`);
+            const target = others.find((c) => c.uid === uniqueOpts[0]);
+            if (!target || getCard(target.defId).kind !== def.cost.cardKind) {
+              return fail(`That card isn't a ${def.cost.cardKind === "time" ? "time bonus" : "power-up"}.`);
+            }
+            costUids = uniqueOpts;
+            break;
+          }
+          case "discard-non-time":
+            costUids = others.filter((c) => getCard(c.defId).kind !== "time").map((c) => c.uid);
+            break;
+          case "reduce-hand": {
+            nextDelta = s.flags.handLimitDelta - def.cost.by;
+            if (HAND_LIMIT + nextDelta < 1) return fail("Your hand limit can't drop below 1.");
+            break;
+          }
+        }
+
+        // Extra requirements for specific curses
+        if (info.special === "drained-brain") {
+          if (!opts.banCategory) return fail("Choose a question category to ban.");
+          if (!categoriesFor(cfg.mode, cfg.size).includes(opts.banCategory)) return fail("That category isn't in this game.");
+          if (s.pendingQuestion && s.pendingQuestion.category === opts.banCategory) {
+            return fail("You can't ban the category of the question that's waiting for an answer.");
+          }
+          banCategory = opts.banCategory;
+        }
+
+        const costCards = others.filter((c) => costUids.includes(c.uid));
+        let rolled: number | undefined;
+        let safe: boolean | undefined;
+        if (def.cost.kind === "roll") {
+          rolled = 1 + Math.floor(Math.random() * 6);
+          safe = def.cost.safe === "even" ? rolled % 2 === 0 : rolled >= 5;
+        }
+
+        const discardBase = [...s.discard, def.id, ...costCards.map((c) => c.defId)];
+        let hand = others.filter((c) => !costUids.includes(c.uid));
+
+        if (safe) {
+          set({ hand, discard: discardBase });
+          get().pushToast("dice", `Rolled a ${rolled}`, `${def.title} fizzles — no effect. The card is discarded.`);
+          return { ok: true, title: def.title, cast: false, rolled, safe: true };
+        }
+
+        let active = [...s.activeCurses];
+        let deck = s.deck;
+        let flags = { ...s.flags, handLimitDelta: nextDelta };
+        const id = uid("curse");
+        let toastMsg = "";
+
+        if (info.special === "overflowing-chalice") {
+          active.push({
+            id,
+            defId: def.id,
+            title: def.title,
+            icon: def.icon,
+            text: "Next 3 reward draws: draw 1 extra card (keep the same number).",
+            block: "none",
+            special: info.special,
+            charges: 3,
+            clearable: false,
+          });
+          toastMsg = "The next 3 reward draws each add one extra card to draw.";
+        } else if (info.special === "drained-brain") {
+          active.push({
+            id,
+            defId: def.id,
+            title: def.title,
+            icon: def.icon,
+            text: `No ${CATEGORY_META[banCategory!].label} questions for the rest of the round.`,
+            block: "none",
+            special: info.special,
+            category: banCategory,
+            clearable: false,
+          });
+          toastMsg = `${CATEGORY_META[banCategory!].label} questions are banned for the rest of the round.`;
+        } else if (info.special === "spotty-memory") {
+          const cats = categoriesFor(cfg.mode, cfg.size);
+          const choices = cats.filter((c) => c !== s.pendingQuestion?.category);
+          const pick = choices.length ? choices[Math.floor(Math.random() * choices.length)] : cats[0];
+          active.push({
+            id,
+            defId: def.id,
+            title: def.title,
+            icon: def.icon,
+            text: `Disabled category: ${CATEGORY_META[pick].label}. Rerolls after every answered question.`,
+            block: "none",
+            special: info.special,
+            category: pick,
+            clearable: false,
+          });
+          toastMsg = `${CATEGORY_META[pick].label} is disabled until the next question is answered, then it rerolls.`;
+        } else if (info.special === "sandman") {
+          deck = s.deck.filter((c) => getCard(c).kind === "time");
+          active.push({
+            id,
+            defId: def.id,
+            title: def.title,
+            icon: def.icon,
+            text: "Only time bonus cards can be drawn for the rest of the round.",
+            block: "none",
+            special: info.special,
+            clearable: false,
+          });
+          toastMsg = "Non-time-bonus cards were stripped from the deck. Only time bonuses can be drawn now.";
+        } else if (info.special === "pocketwatch") {
+          active.push({
+            id,
+            defId: def.id,
+            title: def.title,
+            icon: def.icon,
+            text: `Hand limit reduced by 1. From any draw you may keep any number of time bonuses — they count as one card kept.`,
+            block: "none",
+            special: info.special,
+            clearable: false,
+          });
+          toastMsg = `Hand limit is now ${Math.max(1, HAND_LIMIT + nextDelta)}. Time bonuses are unlimited in each draw.`;
+        } else if (info.special === "free-question") {
+          active.push({
+            id,
+            defId: def.id,
+            title: def.title,
+            icon: def.icon,
+            text: cardText(def, size) + " When the hider clears this curse, the seekers' next question is free (no cards to the hider).",
+            block: info.block,
+            special: info.special,
+            clearable: true,
+          });
+          toastMsg = "Clear it once the seekers complete the task. Their next question will then be free.";
+        } else {
+          const minutes = info.minutes ? info.minutes[sizeIdx] : undefined;
+          active.push({
+            id,
+            defId: def.id,
+            title: def.title,
+            icon: def.icon,
+            text: cardText(def, size),
+            block: info.block,
+            special: info.special,
+            clearable: info.duration !== "rest",
+            expiresAtSec: info.duration === "timed" && minutes ? Math.floor(getElapsedSec(s)) + minutes * 60 : undefined,
+            bonus: info.bonus
+              ? { minutes: info.bonus[sizeIdx], label: info.bonusLabel ?? "Bonus condition met", claimed: false }
+              : undefined,
+          });
+          toastMsg =
+            info.block === "questions"
+              ? "Questions are blocked until the seekers complete the curse and you clear it."
+              : info.block === "transit"
+                ? "Transit is blocked until the curse is cleared."
+                : info.block === "both"
+                  ? "Questions and transit are blocked until the curse is cleared."
+                  : info.duration === "timed" && minutes
+                    ? `Active for ${minutes} minutes of game clock.`
+                    : "Curse is now in effect.";
+        }
+
+        set({ hand, discard: discardBase, activeCurses: active, deck, flags });
+        get().pushToast("success", `${def.title} cast`, toastMsg);
+        return { ok: true, title: def.title, cast: true, rolled, safe };
+      },
+
+      clearCurse: (id) => {
+        const s = get();
+        const curse = s.activeCurses.find((c) => c.id === id);
+        if (!curse) return;
+        if (!curse.clearable) {
+          get().pushToast("info", "That curse stays active", "It lasts for the rest of the round or is removed automatically.");
+          return;
+        }
+        const activeCurses = s.activeCurses.filter((c) => c.id !== id);
+        const expired = curse.expiresAtSec !== undefined && curse.expiresAtSec <= getElapsedSec(s);
+        if (expired) {
+          set({ activeCurses });
+          get().pushToast("info", "Curse expired", `${curse.title} ran out of time.`);
+          return;
+        }
+        if (curse.special === "free-question") {
+          set({ activeCurses, flags: { ...s.flags, freeNextQuestion: true } });
+          get().pushToast("success", "Curse cleared", "The seekers' next question is free — the hider draws no cards for it.");
+        } else {
+          set({ activeCurses });
+          get().pushToast("success", "Curse cleared", `${curse.title} is no longer active.`);
+        }
+      },
+
+      claimCurseBonus: (id) => {
+        const s = get();
+        const curse = s.activeCurses.find((c) => c.id === id);
+        if (!curse || !curse.bonus || curse.bonus.claimed) return;
+        set({
+          bonusMinutes: s.bonusMinutes + curse.bonus.minutes,
+          activeCurses: s.activeCurses.map((c) => (c.id === id ? { ...c, bonus: { ...c.bonus!, claimed: true } } : c)),
+        });
+        get().pushToast("success", `+${curse.bonus.minutes} bonus minutes`, `${curse.bonus.label}. Banked straight onto the hider's final time.`);
+      },
+
+      endRound: (reason) => {
+        const s = get();
+        if (!s.config || !s.board || s.phase === "ended") return;
+        const score = scoreRound(s);
+        const cfg = s.config;
+        const result: RoundResult = {
+          id: uid("round"),
+          roundNumber: get().leaderboard.length + 1,
+          mode: cfg.mode,
+          size: cfg.size,
+          units: cfg.units,
+          hiderName: cfg.hiderName || "Hider",
+          seekerName: cfg.seekerName || "Seekers",
+          placeLabel: cfg.center.label,
+          baseSec: score.baseSec,
+          curseBonusMin: score.curseBonusMin,
+          cardBonusMin: score.cardBonusMin,
+          totalSec: score.totalSec,
+          reason,
+          endedAt: Date.now(),
+          hand: s.hand.map((c) => ({ defId: c.defId, isCopy: c.isCopy })),
+        };
+        const droppedDrawCards = s.draws.flatMap((d) => d.cards);
+        set({
+          phase: "ended",
+          elapsedSec: score.baseSec,
+          clockRunning: false,
+          clockStartedAt: null,
+          bonusMinutes: s.bonusMinutes,
+          pendingQuestion: null,
+          draws: [],
+          discard: [...s.discard, ...droppedDrawCards],
+          selectedDefId: null,
+          mapPreview: null,
+          pickMode: null,
+          busy: null,
+          leaderboard: [...s.leaderboard, result],
+          lastResult: result,
+          endModalOpen: true,
+        });
+      },
+
+      pauseClock: () => {
+        const s = get();
+        if (!s.clockRunning) return;
+        const sec = Math.floor(getElapsedSec(s));
+        set({ elapsedSec: sec, clockRunning: false, clockStartedAt: null });
+      },
+
+      resumeClock: () => {
+        const s = get();
+        if (s.clockRunning || s.phase !== "seeking") return;
+        set({ clockRunning: true, clockStartedAt: Date.now() });
+      },
+
+      closeEndModal: () => set({ endModalOpen: false }),
+      openEndModal: () => {
+        if (get().lastResult) set({ endModalOpen: true });
+      },
+
+      pushToast: (kind, title, message) => {
+        const id = toastSeq++;
+        set({ toasts: [...get().toasts.slice(-3), { id, kind, title, message }] });
+      },
+
+      dismissToast: (id) => set({ toasts: get().toasts.filter((t) => t.id !== id) }),
+    }),
+    {
+      name: "hsc-board-chop-v2",
+      version: 1,
+      storage: createJSONStorage(() => (typeof window !== "undefined" && window.localStorage ? window.localStorage : fallbackStorage)),
+      partialize: (s) => ({
+        screen: s.screen,
+        config: s.config,
+        phase: s.phase,
+        role: s.role,
+        autoAnswer: s.autoAnswer,
+        board: s.board,
+        seeker: s.seeker,
+        hider: s.hider,
+        lastQuestionAt: s.lastQuestionAt,
+        pendingQuestion: s.pendingQuestion,
+        moveFromStationId: s.moveFromStationId,
+        draws: s.draws,
+        deck: s.deck,
+        hand: s.hand,
+        discard: s.discard,
+        activeCurses: s.activeCurses,
+        flags: s.flags,
+        bonusMinutes: s.bonusMinutes,
+        elapsedSec: s.elapsedSec,
+        clockRunning: s.clockRunning,
+        clockStartedAt: s.clockStartedAt,
+        history: s.history,
+        expertAsked: s.expertAsked,
+        leaderboard: s.leaderboard,
+        roundNumber: s.roundNumber,
+        lastResult: s.lastResult,
+        endModalOpen: s.endModalOpen,
+        selectedCategory: s.selectedCategory,
+        selectedDefId: s.selectedDefId,
+        customDistance: s.customDistance,
+      }),
+    },
+  ),
+);
+
+export { formatClock };
