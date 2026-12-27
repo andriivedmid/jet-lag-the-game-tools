@@ -1,7 +1,7 @@
 import { Check, Copy, RefreshCw, Users } from "lucide-react";
 import { useState } from "react";
 import { useGame } from "../store";
-import { hostLobby, leaveLobby, lobbyInviteLink, useLobby } from "../lib/lobby";
+import { hostLobby, leaveLobby, useLobby } from "../lib/lobby";
 
 /** Play-mode lobby status: host sees the room code + copy link; guest sees connection state. */
 export default function LobbyChip() {
@@ -31,12 +31,12 @@ export default function LobbyChip() {
         <button
           type="button"
           className="lobby-copy"
-          title="Copy the invite link for the other player"
+          title="Copy the lobby code for the other player"
           onClick={async () => {
             try {
-              await navigator.clipboard.writeText(lobbyInviteLink(lobby.code!));
+              await navigator.clipboard.writeText(lobby.code!);
               setCopied(true);
-              pushToast("success", "Invite link copied", "Send it to the other player — they'll join as the opposite role.");
+              pushToast("success", "Lobby code copied", `Send ${lobby.code} to the other player — they'll enter it in Join a friend's lobby.`);
               setTimeout(() => setCopied(false), 1800);
             } catch {
               pushToast("info", "Lobby code", lobby.code!);

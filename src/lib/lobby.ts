@@ -463,12 +463,6 @@ export function leaveLobby(): void {
   resetLobby();
 }
 
-export function lobbyInviteLink(code: string): string {
-  const url = new URL(window.location.href);
-  url.searchParams.set("lobby", code);
-  return url.toString();
-}
-
 // Broadcast every shared game change (coalesced to one message per tick).
 useGame.subscribe((state, prev) => {
   if (applyingRemote) return;
