@@ -2,7 +2,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   adminDivisionFor,
   clearAdminCaches,
+  clearPoiCache,
   fetchAdminGeometries,
+  fetchPois,
   fetchStationAdmins,
   isInactiveStation,
   normalizeStations,
@@ -201,5 +203,56 @@ describe("administrative divisions from local boundary geometry", () => {
     const geoms = await fetchAdminGeometries([COUNTRY, COUNTY_A], { lat: 37.772, lng: -122.419 });
     expect(geoms[COUNTRY.id]?.length).toBeGreaterThan(0);
     expect(geoms[COUNTY_A.id]?.length).toBeGreaterThan(0);
+  });
+});
+
+describe("POI search beyond the board", () => {
+  const bounds: Bounds = { south: 37.76, west: -122.43, north: 37.78, east: -122.41 };
+  const airport = { type: "node", id: 42, lat: 37.77, lon: -122.2, tags: { name: "Bay Airport", iata: "BAY", aeroway: "aerodrome" } };
+
+  function mockAirportByBbox() {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: unknown, init?: { body?: string }) => {
+        const body = decodeURIComponent(String(init?.body ?? ""));
+        const m = body.match(/\((-?\d+\.\d+),(-?\d+\.\d+),(-?\d+\.\d+),(-?\d+\.\d+)\)/);
+        let elements: unknown[] = [];
+        if (m) {
+          const [south, west, north, east] = m.slice(1).map(Number);
+          if (airport.lat >= south && airport.lat <= north && airport.lon >= west && airport.lon <= east) elements = [airport];
+        }
+        return new Response(JSON.stringify({ elements }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }),
+    );
+  }
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    clearPoiCache();
+  });
+
+  it("finds an airport outside the board when it is the nearest airport for the board", async () => {
+    mockAirportByBbox();
+    const res = await fetchPois("airport", bounds);
+    expect(res.features.map((f) => f.name)).toContain("Bay Airport");
+  });
+
+  it("fetches every POI within a Tentacles reach even when it lies outside the board", async () => {
+    const poi = { type: "node", id: 7, lat: 37.77, lon: -122.38, tags: { name: "Reach Museum", tourism: "museum" } };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: unknown, init?: { body?: string }) => {
+        const body = decodeURIComponent(String(init?.body ?? ""));
+        const m = body.match(/\((-?\d+\.\d+),(-?\d+\.\d+),(-?\d+\.\d+),(-?\d+\.\d+)\)/);
+        const elements: unknown[] = [];
+        if (m) {
+          const [south, west, north, east] = m.slice(1).map(Number);
+          if (poi.lat >= south && poi.lat <= north && poi.lon >= west && poi.lon <= east) elements.push(poi);
+        }
+        return new Response(JSON.stringify({ elements }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }),
+    );
+    const res = await fetchPois("museum", bounds, false, { reach: { center: { lat: 37.77, lng: -122.4 }, radiusM: 3000 } });
+    expect(res.features.map((f) => f.name)).toContain("Reach Museum");
   });
 });

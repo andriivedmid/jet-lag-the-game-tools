@@ -23,6 +23,7 @@ import {
   fetchStationAdmins,
   getWeatherTable,
   type PoiResult,
+  type PoiSearchOptions,
 } from "../lib/external";
 import type { AdminArea, AdminDivisionPreview, QuestionDef } from "../types";
 import type { BoundaryRing } from "../lib/boundary";
@@ -171,8 +172,16 @@ export default function QuestionComposer({ def }: { def: QuestionDef }) {
   const autoComputable = isAutoComputableKind(pending.kind, !!pending.params.poiKey);
 
   const needPoi = !!def.poi && (def.kind === "poi-match" || def.kind === "poi-measure" || def.kind === "tentacle");
+  const poiSearch = useMemo<PoiSearchOptions | undefined>(() => {
+    if (!needPoi) return undefined;
+    if (def.kind === "tentacle") {
+      const radiusM = pending.params.radiusM ?? 0;
+      return radiusM > 0 ? { reach: { center: seeker, radiusM } } : undefined;
+    }
+    return { points: [seeker] };
+  }, [needPoi, def.kind, pending.params.radiusM, seeker]);
 
-  // Load POIs
+  // Load POIs (including nearby features just outside the board)
   useEffect(() => {
     if (!needPoi || !def.poi) {
       setPoiState({ loading: false, error: null, result: null });
@@ -180,7 +189,7 @@ export default function QuestionComposer({ def }: { def: QuestionDef }) {
     }
     let cancelled = false;
     setPoiState({ loading: true, error: null, result: null });
-    fetchPois(def.poi, board.bounds)
+    fetchPois(def.poi, board.bounds, false, poiSearch)
       .then((result) => {
         if (!cancelled) setPoiState({ loading: false, error: null, result });
       })
@@ -190,15 +199,15 @@ export default function QuestionComposer({ def }: { def: QuestionDef }) {
     return () => {
       cancelled = true;
     };
-  }, [needPoi, def.poi, board.bounds]);
+  }, [needPoi, def.poi, board.bounds, poiSearch]);
 
   const retryPoi = useCallback(() => {
     if (!def.poi) return;
     setPoiState({ loading: true, error: null, result: null });
-    fetchPois(def.poi, board.bounds, true)
+    fetchPois(def.poi, board.bounds, true, poiSearch)
       .then((result) => setPoiState({ loading: false, error: null, result }))
       .catch((err: unknown) => setPoiState({ loading: false, error: err instanceof Error ? err.message : "Couldn't load map data.", result: null }));
-  }, [def.poi, board.bounds]);
+  }, [def.poi, board.bounds, poiSearch]);
 
   // Preload weather
   useEffect(() => {
@@ -438,7 +447,7 @@ export default function QuestionComposer({ def }: { def: QuestionDef }) {
             <>
               <LoaderCircle size={16} className="spin" />
               <span>
-                Finding {poiMeta?.plural} inside the board on OpenStreetMap…
+                Finding {poiMeta?.plural} on and around the board on OpenStreetMap…
               </span>
             </>
           )}
@@ -446,7 +455,7 @@ export default function QuestionComposer({ def }: { def: QuestionDef }) {
             <>
               <CheckCircle2 size={16} />
               <span>
-                <strong>{poiState.result.features.length}</strong> {poiState.result.features.length === 1 ? poiMeta?.label.toLowerCase() : poiMeta?.plural} found inside the board. Gold dots show them on the map.
+                <strong>{poiState.result.features.length}</strong> {poiState.result.features.length === 1 ? poiMeta?.label.toLowerCase() : poiMeta?.plural} found in or near the board (within the relevant reach). Gold dots show them on the map.
                 {poiState.result.truncated && " Results were capped — nearest matches may be approximate."}
               </span>
             </>

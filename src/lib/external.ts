@@ -234,7 +234,7 @@ function overpassBody(poi: PoiKey, b: Bounds, limit: number): string {
     case "rail-station":
       return `[out:json][timeout:25];(nwr["railway"="station"](${bb}););out center ${limit};`;
     case "major-city":
-      return `[out:json][timeout:25];(node["place"="city"]["population"~"^[1-9][0-9]{6,}$"](${bb}););out 200;`;
+      return `[out:json][timeout:25];(node["place"="city"]["population"~"^[1-9][0-9]{6,}$"](${bb}););out center ${limit};`;
   }
 }
 
@@ -243,18 +243,36 @@ export interface PoiResult {
   truncated: boolean;
 }
 
+export interface PoiSearchOptions {
+  /** Extra points (e.g. the seekers' spot) that need exact nearest-POI results too. */
+  points?: LatLng[];
+  /** Include every POI within this radius of a center (Tentacles reach) instead of doing nearest-POI expansion. */
+  reach?: { center: LatLng; radiusM: number };
+}
+
 const poiCache = new Map<string, Promise<PoiResult>>();
 
 export function clearPoiCache(): void {
   poiCache.clear();
 }
 
-export async function fetchPois(poi: PoiKey, bounds: Bounds, force = false): Promise<PoiResult> {
-  const key = `${poi}|${boundsKey(bounds)}`;
+function poiCacheKey(poi: PoiKey, bounds: Bounds, opts?: PoiSearchOptions): string {
+  const points = opts?.points?.length
+    ? `p:${opts.points
+        .map((p) => `${p.lat.toFixed(4)},${p.lng.toFixed(4)}`)
+        .sort()
+        .join(";")}`
+    : "";
+  const reach = opts?.reach ? `r:${opts.reach.center.lat.toFixed(4)},${opts.reach.center.lng.toFixed(4)},${Math.round(opts.reach.radiusM)}` : "";
+  return [poi, boundsKey(bounds), points, reach].filter(Boolean).join("|");
+}
+
+export async function fetchPois(poi: PoiKey, bounds: Bounds, force = false, opts?: PoiSearchOptions): Promise<PoiResult> {
+  const key = poiCacheKey(poi, bounds, opts);
   if (force) poiCache.delete(key);
   const existing = poiCache.get(key);
   if (existing) return existing;
-  const promise = fetchPoisUncached(poi, bounds).catch((err) => {
+  const promise = fetchPoisUncached(poi, bounds, opts).catch((err) => {
     poiCache.delete(key);
     throw err;
   });
@@ -262,15 +280,114 @@ export async function fetchPois(poi: PoiKey, bounds: Bounds, force = false): Pro
   return promise;
 }
 
-async function fetchPoisUncached(poi: PoiKey, bounds: Bounds): Promise<PoiResult> {
-  const limit = poi === "park" ? 2000 : 1500;
-  try {
-    const elements = await runOverpass(overpassBody(poi, bounds, limit), 16000);
-    return normalizePois(poi, elements, limit);
-  } catch (err) {
-    const detail = err instanceof Error ? err.message : "network error";
-    throw new Error(`Couldn't load ${POI_META[poi].plural} from OpenStreetMap. ${detail}`);
+function unionBounds(a: Bounds, b: Bounds): Bounds {
+  return {
+    south: Math.min(a.south, b.south),
+    west: Math.min(a.west, b.west),
+    north: Math.max(a.north, b.north),
+    east: Math.max(a.east, b.east),
+  };
+}
+
+function expandBoundsMeters(b: Bounds, meters: number): Bounds {
+  if (!Number.isFinite(meters) || meters <= 0) return b;
+  const latPad = meters / 111195;
+  const cosLat = Math.max(0.02, Math.min(Math.abs(Math.cos((b.south * Math.PI) / 180)), Math.abs(Math.cos((b.north * Math.PI) / 180))));
+  const lngPad = meters / (111195 * cosLat);
+  return {
+    south: Math.max(-90, b.south - latPad),
+    north: Math.min(90, b.north + latPad),
+    west: Math.max(-180, b.west - lngPad),
+    east: Math.min(180, b.east + lngPad),
+  };
+}
+
+function mergePoiFeatures(base: PoiFeature[], incoming: PoiFeature[]): PoiFeature[] {
+  if (!incoming.length) return base;
+  const seen = new Set(base.map((f) => f.id));
+  const out = [...base];
+  for (const f of incoming) {
+    if (seen.has(f.id)) continue;
+    seen.add(f.id);
+    out.push(f);
   }
+  return out;
+}
+
+/** Grid of spots covering the board + worst-case cell half-diagonal, for completeness bounds. */
+function boardCoverageSamples(bounds: Bounds): { points: LatLng[]; halfDiagM: number } {
+  const N = 16;
+  const points: LatLng[] = [];
+  for (let i = 0; i <= N; i++) {
+    const lat = bounds.south + ((bounds.north - bounds.south) * i) / N;
+    for (let j = 0; j <= N; j++) {
+      const lng = bounds.west + ((bounds.east - bounds.west) * j) / N;
+      points.push({ lat, lng });
+    }
+  }
+  const cosLat = Math.max(0.02, Math.min(Math.abs(Math.cos((bounds.south * Math.PI) / 180)), Math.abs(Math.cos((bounds.north * Math.PI) / 180))));
+  const halfLatM = (((bounds.north - bounds.south) / N) * 111195) / 2;
+  const halfLngM = (((bounds.east - bounds.west) / N) * 111195 * cosLat) / 2;
+  return { points, halfDiagM: Math.hypot(halfLatM, halfLngM) };
+}
+
+async function fetchPoisUncached(poi: PoiKey, bounds: Bounds, opts?: PoiSearchOptions): Promise<PoiResult> {
+  const limit = poi === "park" ? 2000 : poi === "major-city" ? 200 : 1500;
+  let features: PoiFeature[] = [];
+  let truncated = false;
+
+  const queryBox = async (box: Bounds): Promise<void> => {
+    try {
+      const elements = await runOverpass(overpassBody(poi, box, limit), 26000, { nonEmpty: true });
+      const res = normalizePois(poi, elements, limit);
+      features = mergePoiFeatures(features, res.features);
+      truncated = truncated || res.truncated;
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : "network error";
+      throw new Error(`Couldn't load ${POI_META[poi].plural} from OpenStreetMap. ${detail}`);
+    }
+  };
+
+  // Tentacles only care about POIs within reach of the seekers' point.
+  if (opts?.reach) {
+    const c = opts.reach.center;
+    const reachBox = expandBoundsMeters({ south: c.lat, north: c.lat, west: c.lng, east: c.lng }, opts.reach.radiusM + 1);
+    await queryBox(reachBox);
+    return { features, truncated };
+  }
+
+  // Start inside the board. If there are none at all, progressively widen around the board
+  // until we find the nearest ones (e.g. commercial airports outside a city boundary).
+  await queryBox(bounds);
+  if (!features.length) {
+    let radiusM = 25_000;
+    for (let k = 0; k < 6 && !features.length; k++) {
+      await queryBox(expandBoundsMeters(bounds, radiusM));
+      radiusM *= 2;
+    }
+  }
+  if (!features.length) return { features: [], truncated };
+
+  // For every spot on the board, its nearest POI must be fetched. Let x be the largest
+  // distance from any board spot to the nearest POI we already have; any still-missing
+  // POI that could be nearest to a board spot must lie within x of the board. Query that
+  // expanded area (plus balls around any extra points whose nearest result matters).
+  const samples = boardCoverageSamples(bounds);
+  let maxNearestM = 0;
+  for (const p of samples.points) {
+    const d = nearestPoiToPoint(features, p).distanceM;
+    if (d > maxNearestM) maxNearestM = d;
+  }
+  const boardPadM = maxNearestM + samples.halfDiagM + 1;
+  let finalBox = expandBoundsMeters(bounds, boardPadM);
+  for (const p of opts?.points ?? []) {
+    const d = nearestPoiToPoint(features, p).distanceM;
+    if (!Number.isFinite(d)) continue;
+    const pointBox = expandBoundsMeters({ south: p.lat, north: p.lat, west: p.lng, east: p.lng }, d + 1);
+    finalBox = unionBounds(finalBox, pointBox);
+  }
+  await queryBox(finalBox);
+  return { features, truncated };
 }
 
 function normalizePois(poi: PoiKey, elements: OverpassElement[], limit: number): PoiResult {

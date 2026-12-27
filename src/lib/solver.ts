@@ -341,7 +341,7 @@ export async function computeAnswer(
   if (pending.kind === "poi-match") {
     const poiKey = p.poiKey!;
     const meta = POI_META[poiKey];
-    const res = await fetchPois(poiKey, bounds);
+    const res = await fetchPois(poiKey, bounds, false, { points: [at] });
     const features = res.features;
     if (!features.length) {
       return nullComput(poiKey, keepAll, `No ${meta.plural} were found anywhere on the board — this is a null answer. Null answers still earn cards.`);
@@ -367,7 +367,7 @@ export async function computeAnswer(
   if (pending.kind === "poi-measure") {
     const poiKey = p.poiKey!;
     const meta = POI_META[poiKey];
-    const res = await fetchPois(poiKey, bounds);
+    const res = await fetchPois(poiKey, bounds, false, { points: [at] });
     const features = res.features;
     if (!features.length) {
       return nullComput(poiKey, keepAll, `No ${meta.plural} were found anywhere on the board — this is a null answer. Null answers still earn cards.`);
@@ -393,7 +393,7 @@ export async function computeAnswer(
     const poiKey = p.poiKey!;
     const meta = POI_META[poiKey];
     const R = p.radiusM ?? 0;
-    const res = await fetchPois(poiKey, bounds);
+    const res = await fetchPois(poiKey, bounds, false, { reach: { center: at, radiusM: R } });
     const features = res.features;
     const dHS = haversineMeters(hider, at);
     if (dHS > R + 0.01) {
