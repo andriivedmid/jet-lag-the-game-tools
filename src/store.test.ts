@@ -14,6 +14,7 @@ import { buildPending } from "./lib/pending";
 import { getDefsFor } from "./data/questions";
 import { getCard } from "./data/cards";
 import { clearAdminCaches, clearPoiCache, clearStationCache } from "./lib/external";
+import { decodeMask } from "./lib/geo";
 
 const SF = { lat: 37.7749, lng: -122.4194 };
 
@@ -214,6 +215,18 @@ describe("new game", () => {
 });
 
 describe("radar answers, stations and draws", () => {
+  it("records the impossible board area separately from station hiding zones", async () => {
+    start();
+    const before = useGame.getState().board!.areaMask;
+    expect(before).toBeTruthy();
+    await askAndAnswer(def("standard", "small", "radar", "1 mi"));
+    const after = useGame.getState().board!.areaMask;
+    expect(after).not.toBe(before);
+    const cells = decodeMask(after!);
+    expect(cells.some((v) => v === 0)).toBe(true); // area outside the radar circle is impossible
+    expect(cells.some((v) => v === 1)).toBe(true);
+  });
+
   it("yes: keeps only stations within 1 mi, draws 2 keep 1, then auto-returns to the seeker view", async () => {
     start({}, true);
     await askAndAnswer(def("standard", "small", "radar", "1 mi"));

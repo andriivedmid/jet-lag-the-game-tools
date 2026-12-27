@@ -173,6 +173,8 @@ export interface AnswerComputation {
   detail: string;
   negative: boolean;
   keep: (lat: number, lng: number, index: number) => boolean;
+  /** Coordinate-only version of keep used to grey out the impossible board area. */
+  areaKeep?: (lat: number, lng: number) => boolean;
   rewardOverride?: { draw: number; keep: number };
   dataNote?: string;
   /** Optional extra chop radius limitation is handled inside keep. */

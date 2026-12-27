@@ -15,6 +15,7 @@ import { POI_META } from "../data/questions";
 import {
   adminAreaKey,
   adminDivisionFor,
+  fetchAdminGeometries,
   fetchPointAdmins,
   fetchPois,
   fetchStationAdmins,
@@ -24,6 +25,7 @@ import {
   sampleWeather,
   weatherValueLabel,
 } from "./external";
+import { pointInBoundary } from "./boundary";
 import { formatDistanceMeters, haversineMeters } from "./geo";
 
 export interface SolverContext {
@@ -233,15 +235,17 @@ export async function computeAnswer(
     const R = p.radiusM ?? 0;
     const dH = haversineMeters(hider, at);
     const yes = dH <= R + 0.01;
+    const keep = (lat: number, lng: number) => {
+      const d = haversineMeters({ lat, lng }, at);
+      return yes ? d <= R + 0.01 : d > R + 0.01;
+    };
     return {
       answer: yes ? "yes" : "no",
       label: yes ? "Yes" : "No",
       detail: `Hider is ${formatDistanceMeters(dH, units)} from the seekers (radar ${p.radiusLabel ?? formatDistanceMeters(R, units)}).`,
       negative: !yes,
-      keep: (lat, lng) => {
-        const d = haversineMeters({ lat, lng }, at);
-        return yes ? d <= R + 0.01 : d > R + 0.01;
-      },
+      keep,
+      areaKeep: keep,
     };
   }
 
@@ -251,16 +255,18 @@ export async function computeAnswer(
     const dPrev = haversineMeters(hider, from);
     const dNow = haversineMeters(hider, at);
     const hotter = dNow <= dPrev + 0.001;
+    const keep = (lat: number, lng: number) => {
+      const prev = haversineMeters({ lat, lng }, from);
+      const now = haversineMeters({ lat, lng }, at);
+      return hotter ? now <= prev + 0.001 : now > prev + 0.001;
+    };
     return {
       answer: hotter ? "hotter" : "colder",
       label: hotter ? "Hotter" : "Colder",
       detail: `Hider was ${formatDistanceMeters(dPrev, units)} away, now ${formatDistanceMeters(dNow, units)} away.`,
       negative: !hotter,
-      keep: (lat, lng) => {
-        const prev = haversineMeters({ lat, lng }, from);
-        const now = haversineMeters({ lat, lng }, at);
-        return hotter ? now <= prev + 0.001 : now > prev + 0.001;
-      },
+      keep,
+      areaKeep: keep,
     };
   }
 
@@ -271,6 +277,10 @@ export async function computeAnswer(
     const bH = Math.floor(hider[axis]);
     const same = bS === bH;
     const deg = (v: number) => `${Math.floor(v)}° (${v.toFixed(2)}°)`;
+    const keep = (lat: number, lng: number) => {
+      const v = axis === "lat" ? lat : lng;
+      return (Math.floor(v) === bS) === same;
+    };
     return {
       answer: same ? "yes" : "no",
       label: same ? "Yes" : "No",
@@ -278,10 +288,8 @@ export async function computeAnswer(
         ? `Both in the same ${axis === "lat" ? "latitude" : "longitude"} degree band (${deg(hider[axis])}).`
         : `Seekers: ${deg(at[axis])} · Hider: ${deg(hider[axis])}.`,
       negative: !same,
-      keep: (lat, lng) => {
-        const v = axis === "lat" ? lat : lng;
-        return (Math.floor(v) === bS) === same;
-      },
+      keep,
+      areaKeep: keep,
     };
   }
 
@@ -323,6 +331,18 @@ export async function computeAnswer(
     const titleWord = rank === 0 ? "country" : `${ordinal(rank)} administrative division`;
     if (same) detail += ` Same ${titleWord}.`;
 
+    // Spatial area from the seekers' division polygon (skip country geometry, which is huge).
+    let areaKeep: ((lat: number, lng: number) => boolean) | undefined;
+    if (rank > 0 && seekerVal) {
+      try {
+        const geoms = await fetchAdminGeometries([seekerVal], { lat: (bounds.south + bounds.north) / 2, lng: (bounds.west + bounds.east) / 2 });
+        const rings = geoms[seekerVal.id] ?? [];
+        if (rings.length) areaKeep = (lat, lng) => pointInBoundary(rings, { lat, lng }) === same;
+      } catch {
+        // Highlight is best-effort; station elimination still works.
+      }
+    }
+
     return {
       answer: same ? "yes" : "no",
       label: same ? "Yes" : "No",
@@ -334,6 +354,7 @@ export async function computeAnswer(
         const key = adminAreaKey(stationVals[index]);
         return same ? key === seekerKey : key !== seekerKey;
       },
+      areaKeep,
     };
   }
 
@@ -351,6 +372,7 @@ export async function computeAnswer(
     const same = nearS.index === nearH.index;
     const fS = features[nearS.index];
     const fH = features[nearH.index];
+    const keep = (lat: number, lng: number) => (nearestAmong(features, { lat, lng }) === nearS.index) === same;
     return {
       answer: same ? "yes" : "no",
       label: same ? "Yes" : "No",
@@ -358,7 +380,8 @@ export async function computeAnswer(
         ? `Both are nearest to ${fS.name} (${formatDistanceMeters(nearH.distanceM, units)} from the hider).`
         : `Seekers: ${fS.name} (${formatDistanceMeters(nearS.distanceM, units)}) · Hider: ${fH.name} (${formatDistanceMeters(nearH.distanceM, units)}).`,
       negative: !same,
-      keep: (lat, lng) => (nearestAmong(features, { lat, lng }) === nearS.index) === same,
+      keep,
+      areaKeep: keep,
       dataNote: res.truncated ? `OpenStreetMap returned the maximum number of ${meta.plural}; nearest results may be approximate.` : undefined,
     };
   }
@@ -375,15 +398,17 @@ export async function computeAnswer(
     const dS = nearestPoiToPoint(features, at).distanceM;
     const dH = nearestPoiToPoint(features, hider).distanceM;
     const closer = dH <= dS;
+    const keep = (lat: number, lng: number) => {
+      const d = nearestPoiToPoint(features, { lat, lng }).distanceM;
+      return closer ? d <= dS + 0.05 : d > dS + 0.05;
+    };
     return {
       answer: closer ? "closer" : "further",
       label: closer ? "Closer" : "Further",
       detail: `Nearest ${meta.label.toLowerCase()}: seekers ${formatDistanceMeters(dS, units)}, hider ${formatDistanceMeters(dH, units)}.`,
       negative: !closer,
-      keep: (lat, lng) => {
-        const d = nearestPoiToPoint(features, { lat, lng }).distanceM;
-        return closer ? d <= dS + 0.05 : d > dS + 0.05;
-      },
+      keep,
+      areaKeep: keep,
       dataNote: res.truncated ? `OpenStreetMap returned the maximum number of ${meta.plural}; nearest results may be approximate.` : undefined,
     };
   }
@@ -397,12 +422,14 @@ export async function computeAnswer(
     const features = res.features;
     const dHS = haversineMeters(hider, at);
     if (dHS > R + 0.01) {
+      const keep = (lat: number, lng: number) => haversineMeters({ lat, lng }, at) > R + 0.01;
       return {
         answer: "outside",
         label: "Not within reach",
         detail: `Hider is ${formatDistanceMeters(dHS, units)} from the seekers — outside the ${p.radiusLabel} reach of ${meta.plural}.`,
         negative: false,
-        keep: (lat, lng) => haversineMeters({ lat, lng }, at) > R + 0.01,
+        keep,
+        areaKeep: keep,
         dataNote: res.truncated ? `OpenStreetMap returned the maximum number of ${meta.plural}.` : undefined,
       };
     }
@@ -417,12 +444,14 @@ export async function computeAnswer(
     const targetIdx = nearestAmong(candidates, hider);
     const target = candidates[targetIdx];
     const dHT = haversineMeters(hider, target);
+    const keep = (lat: number, lng: number) => haversineMeters({ lat, lng }, at) <= R + 0.01 && nearestAmong(candidates, { lat, lng }) === targetIdx;
     return {
       answer: "named",
       label: target.name,
       detail: `Hider is within ${p.radiusLabel} of the seekers and nearest to ${target.name} (${formatDistanceMeters(dHT, units)}). ${candidates.length} ${candidates.length === 1 ? "candidate" : "candidates"} in reach.`,
       negative: false,
-      keep: (lat, lng) => haversineMeters({ lat, lng }, at) <= R + 0.01 && nearestAmong(candidates, { lat, lng }) === targetIdx,
+      keep,
+      areaKeep: keep,
       dataNote: res.truncated ? `OpenStreetMap returned the maximum number of ${meta.plural}; nearest results may be approximate.` : undefined,
     };
   }
@@ -441,18 +470,20 @@ export async function computeAnswer(
     const answer = diff > tol ? "higher" : diff < -tol ? "lower" : "equal";
     const label = answer === "higher" ? "Higher" : answer === "lower" ? "Lower" : "Equal";
     const fmt = (v: number) => weatherValueLabel(metric, v, units);
+    const keep = (lat: number, lng: number) => {
+      if (answer === "equal") return true;
+      const v = sampleWeather(table, lat, lng, metric);
+      if (!Number.isFinite(v)) return false;
+      const d = v - vS;
+      return answer === "higher" ? d > tol : d < -tol;
+    };
     return {
       answer,
       label,
       detail: `Hider: ${fmt(vH)} · Seekers: ${fmt(vS)}. Live Open-Meteo reading, interpolated across the board.`,
       negative: false,
-      keep: (lat, lng) => {
-        if (answer === "equal") return true;
-        const v = sampleWeather(table, lat, lng, metric);
-        if (!Number.isFinite(v)) return false;
-        const d = v - vS;
-        return answer === "higher" ? d > tol : d < -tol;
-      },
+      keep,
+      areaKeep: keep,
     };
   }
 

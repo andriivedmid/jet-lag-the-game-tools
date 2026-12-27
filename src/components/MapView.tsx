@@ -2,11 +2,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
 import { Crosshair, LocateFixed, Maximize2, Minus, Navigation, Plus, X } from "lucide-react";
-import { useGame } from "../store";
+import { AREA_GRID, useGame } from "../store";
 import type { MapPreview } from "../store";
 import { SIZE_META, decodeMask, formatCoord, formatDistanceMeters } from "../lib/geo";
 import { nearestStation, stationEmoji } from "../lib/external";
-import { renderOrganicBoard, type Ring } from "../lib/organic";
+import { buildImpossibleAreaRings, renderOrganicBoard, type Ring } from "../lib/organic";
 import { ordinal } from "../data/questions";
 import type { Mode } from "../types";
 
@@ -85,6 +85,26 @@ export default function MapView() {
         noCanvas: true,
       }),
     [board.mask, board.stations, config.center.lat, config.center.lng, config.radiusKm, config.boundary, hasBoundary, board.bounds, zoneRadiusM],
+  );
+  const possibleArea = useMemo(() => {
+    try {
+      const bytes = board.areaMask ? decodeMask(board.areaMask) : new Uint8Array(AREA_GRID * AREA_GRID).fill(1);
+      return bytes.length === AREA_GRID * AREA_GRID ? bytes : new Uint8Array(AREA_GRID * AREA_GRID).fill(1);
+    } catch {
+      return new Uint8Array(AREA_GRID * AREA_GRID).fill(1);
+    }
+  }, [board.areaMask]);
+  const impossibleArea = useMemo(
+    () =>
+      buildImpossibleAreaRings({
+        bounds: board.bounds,
+        center: config.center,
+        radiusKm: hasBoundary ? undefined : config.radiusKm,
+        boundary: config.boundary,
+        possibleArea,
+        areaGrid: AREA_GRID,
+      }),
+    [board.bounds, config.center.lat, config.center.lng, config.radiusKm, config.boundary, hasBoundary, possibleArea],
   );
   const remainingPct = board.total > 0 ? (board.remaining / board.total) * 100 : 0;
   const showHider = role === "hider" || phase === "ended";
@@ -204,15 +224,12 @@ export default function MapView() {
           pane: "overlayPane",
           radius,
           stroke: false,
-          fill: showStationAreas,
-          fillColor: "#0c1323",
-          fillOpacity: 0.58,
+          fill: false,
           interactive: false,
         }).addTo(map);
       } else {
         boardCircleRef.current.setLatLng(center);
         boardCircleRef.current.setRadius(radius);
-        boardCircleRef.current.setStyle({ fill: showStationAreas, fillColor: "#0c1323", fillOpacity: 0.58 });
       }
       if (!boardOutlineRef.current) {
         boardOutlineRef.current = L.circle(center, {
@@ -239,50 +256,34 @@ export default function MapView() {
     }
   }, [config.center.lat, config.center.lng, config.radiusKm, hasBoundary, showStationAreas]);
 
-  // Organic zones as vector polygons, so borders stay razor-sharp at every zoom level.
+  // Area + zone overlays as vector polygons, razor-sharp at every zoom level.
   useEffect(() => {
     const group = zoneGroupRef.current;
     if (!group) return;
     group.clearLayers();
     const { south, west, north, east } = board.bounds;
-    const U = overlay.grid;
-    const toLatLngs = (rings: Ring[]) =>
+    const toLatLngs = (rings: Ring[], U: number) =>
       rings.map((ring) => ring.map(([x, y]) => [north - (y / U) * (north - south), west + (x / U) * (east - west)] as [number, number]));
-    if (!showStationAreas) {
-      // Seeker view: show only the area that has been cut away, as a soft hatched cut.
-      // Surviving station zones stay unhighlighted until endgame.
-      if (overlay.cutRings.length) {
-        L.polygon(toLatLngs(overlay.cutRings), {
-          pane: "zonePane",
-          interactive: false,
-          className: "zone-cut",
-          color: "#121826",
-          weight: 1.8,
-          opacity: 0.65,
-          dashArray: "5 5",
-          fillColor: "#121826",
-          fillOpacity: 0.24,
-          fillRule: "evenodd",
-        }).addTo(group);
-      }
-      return;
-    }
-    // Boundary boards keep the board lightly tinted and mark eliminated stations' zones dark.
-    // Circular boards use the dark circle fill underneath instead, so only alive zones draw here.
-    if (hasBoundary && overlay.deadRings.length) {
-      L.polygon(toLatLngs(overlay.deadRings), {
+
+    // Grey out the board area ruled out by the answers. This is independent of station
+    // hiding-zone circles: impossible stations do not have their zones shaded/cut.
+    if (impossibleArea.rings.length) {
+      L.polygon(toLatLngs(impossibleArea.rings, impossibleArea.grid), {
         pane: "zonePane",
         interactive: false,
-        color: "#121826",
-        weight: 2.2,
-        opacity: 0.88,
-        fillColor: "#0c1323",
-        fillOpacity: 0.58,
+        className: "zone-impossible",
+        color: "#4b5563",
+        weight: 1.5,
+        opacity: 0.7,
+        fillColor: "#6b7280",
+        fillOpacity: 0.36,
         fillRule: "evenodd",
       }).addTo(group);
     }
-    if (overlay.rings.length) {
-      L.polygon(toLatLngs(overlay.rings), {
+
+    // Possible station zones stay hidden for seekers until endgame; hiders see them.
+    if (showStationAreas && overlay.rings.length) {
+      L.polygon(toLatLngs(overlay.rings, overlay.grid), {
         pane: "zonePane",
         interactive: false,
         color: "#121826",
@@ -293,7 +294,7 @@ export default function MapView() {
         fillRule: "evenodd",
       }).addTo(group);
     }
-  }, [overlay.rings, overlay.deadRings, overlay.cutRings, overlay.grid, showStationAreas, hasBoundary, board.bounds]);
+  }, [overlay.rings, overlay.grid, impossibleArea, showStationAreas, board.bounds]);
 
   // Hider mode frames the hideout's hiding zone as the default view. The user can
   // still pan/zoom freely; we only refit when entering hider mode or changing hideout.
@@ -551,20 +552,14 @@ export default function MapView() {
 
       {/* Legend */}
       <div className="map-legend glass">
-        {showStationAreas ? (
-          <>
-            <span>
-              <i className="legend-blob alive" /> Possible zones
-            </span>
-            <span>
-              <i className="legend-blob chopped" /> Chopped
-            </span>
-          </>
-        ) : (
+        {showStationAreas && (
           <span>
-            <i className="legend-blob chopped" /> Cut area
+            <i className="legend-blob alive" /> Possible zones
           </span>
         )}
+        <span>
+          <i className="legend-blob impossible" /> Impossible area
+        </span>
         <span>
           <i className="legend-dot station" /> Station
         </span>

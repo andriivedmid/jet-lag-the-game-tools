@@ -53,6 +53,9 @@ import {
 import { computeAnswer, rewardFor } from "./lib/solver";
 import { pendingFromReplacement } from "./lib/pending";
 
+/** Grid resolution for the impossible-area overlay. */
+export const AREA_GRID = 128;
+
 export interface BoardState {
   /** Square bounding box around the circular board (used by overlays and map fit). */
   bounds: Bounds;
@@ -60,10 +63,44 @@ export interface BoardState {
   stations: TransitStation[];
   /** Base64 bytes, one per station: 1 = still possible, 0 = chopped. */
   mask: string;
+  /** Base64 grid bytes (AREA_GRID²) over bounds: 1 = still possible area, 0 = ruled out. */
+  areaMask?: string;
   /** Number of possible stations remaining. */
   remaining: number;
   /** Total number of stations inside the board. */
   total: number;
+}
+
+function openAreaMask(): string {
+  return encodeMask(new Uint8Array(AREA_GRID * AREA_GRID).fill(1));
+}
+
+function applyAreaKeep(areaMask: string | undefined, bounds: Bounds, keep: (lat: number, lng: number) => boolean): string {
+  const n = AREA_GRID;
+  let bytes: Uint8Array;
+  try {
+    bytes = areaMask ? decodeMask(areaMask) : new Uint8Array(n * n).fill(1);
+  } catch {
+    bytes = new Uint8Array(n * n).fill(1);
+  }
+  if (bytes.length !== n * n) bytes = new Uint8Array(n * n).fill(1);
+  let changed = false;
+  const latSpan = bounds.north - bounds.south;
+  const lngSpan = bounds.east - bounds.west;
+  for (let row = 0; row < n; row++) {
+    const lat = bounds.north - ((row + 0.5) / n) * latSpan;
+    const base = row * n;
+    for (let col = 0; col < n; col++) {
+      const idx = base + col;
+      if (!bytes[idx]) continue;
+      const lng = bounds.west + ((col + 0.5) / n) * lngSpan;
+      if (!keep(lat, lng)) {
+        bytes[idx] = 0;
+        changed = true;
+      }
+    }
+  }
+  return changed ? encodeMask(bytes) : areaMask ?? encodeMask(bytes);
 }
 
 export interface MapPreview {
@@ -409,6 +446,7 @@ export const useGame = create<GameStore>()(
             bounds,
             stations: inside,
             mask: encodeMask(cells),
+            areaMask: openAreaMask(),
             remaining: total,
             total,
           },
@@ -563,6 +601,7 @@ export const useGame = create<GameStore>()(
             eliminated--;
           }
           const remaining = curBoard.remaining - eliminated;
+          const areaMask = computed.areaKeep ? applyAreaKeep(curBoard.areaMask, curBoard.bounds, computed.areaKeep) : curBoard.areaMask;
 
           const active = cur.activeCurses.map((c) => ({ ...c }));
           const flags = { ...cur.flags };
@@ -655,7 +694,7 @@ export const useGame = create<GameStore>()(
           };
 
           set({
-            board: { ...curBoard, mask: encodeMask(maskBytes), remaining },
+            board: { ...curBoard, mask: encodeMask(maskBytes), areaMask, remaining },
             pendingQuestion: null,
             draws,
             deck,
@@ -987,7 +1026,7 @@ export const useGame = create<GameStore>()(
           atSec: s.elapsedSec,
         };
         set({
-          board: { ...s.board, mask: encodeMask(cells), remaining: total },
+          board: { ...s.board, mask: encodeMask(cells), areaMask: openAreaMask(), remaining: total },
           phase: "seeking",
           moveFromStationId: null,
           clockRunning: true,

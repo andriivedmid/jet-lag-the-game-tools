@@ -5030,6 +5030,10 @@ h1 {
 .legend-blob.chopped {
   background: repeating-linear-gradient(45deg, #2c3650 0 2px, #4a5573 2px 4px);
 }
+.legend-blob.impossible {
+  background: #9ca3af;
+  border-color: #4b5563;
+}
 .legend-dot {
   width: 8px;
   height: 8px;

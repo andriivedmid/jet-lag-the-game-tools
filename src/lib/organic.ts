@@ -300,6 +300,67 @@ function buildGeometryForZones(opts: OrganicOptions, include: ArrayLike<boolean 
   return { rings, coverage, grid: U, bounds, widthKm, heightKm, hasBoundary: !!boundary };
 }
 
+export interface ImpossibleAreaOptions {
+  bounds: Bounds;
+  center: LatLng;
+  radiusKm?: number;
+  boundary?: BoundaryRing[];
+  /** Row-major 1 = possible / 0 = impossible grid over bounds (areaGrid × areaGrid). */
+  possibleArea: ArrayLike<number>;
+  areaGrid: number;
+}
+
+/**
+ * Turn the persisted possible/impossible area grid into smooth vector rings clipped to the
+ * board (circle or city boundary). Used to grey out the board area ruled out by answers.
+ */
+export function buildImpossibleAreaRings(opts: ImpossibleAreaOptions): { rings: Ring[]; grid: number } {
+  const U = 256;
+  const { bounds } = opts;
+  const G = Math.max(1, Math.floor(opts.areaGrid));
+  const possible = opts.possibleArea;
+  if (!possible || possible.length < G * G) return { rings: [], grid: U };
+  let hasImpossible = false;
+  for (let i = 0; i < G * G; i++) {
+    if (!possible[i]) {
+      hasImpossible = true;
+      break;
+    }
+  }
+  if (!hasImpossible) return { rings: [], grid: U };
+
+  const boundary = opts.boundary?.length ? opts.boundary : undefined;
+  const widthKm = Math.max(0.05, (bounds.east - bounds.west) * KM_PER_DEG * Math.cos((opts.center.lat * Math.PI) / 180));
+  const heightKm = Math.max(0.05, (bounds.north - bounds.south) * KM_PER_DEG);
+  const normBoundary = boundary ? normalizedBoundary(boundary, bounds, U) : undefined;
+  const circleCx = ((opts.center.lng - bounds.west) / (bounds.east - bounds.west)) * U;
+  const circleCy = ((bounds.north - opts.center.lat) / (bounds.north - bounds.south)) * U;
+  const radius = opts.radiusKm ?? 2.5;
+  const circleRx = (radius / widthKm) * U - 0.75;
+  const circleRy = (radius / heightKm) * U - 0.75;
+
+  const cut = new Uint8Array(U * U);
+  let any = false;
+  for (let py = 0; py < U; py++) {
+    const y = py + 0.5;
+    const gy = Math.min(G - 1, Math.floor((y / U) * G));
+    for (let px = 0; px < U; px++) {
+      const x = px + 0.5;
+      const inBoard = normBoundary
+        ? pointInNumericBoundary(normBoundary, x, y)
+        : ((x - circleCx) / circleRx) ** 2 + ((y - circleCy) / circleRy) ** 2 <= 1;
+      if (!inBoard) continue;
+      const gx = Math.min(G - 1, Math.floor((x / U) * G));
+      if (!possible[gy * G + gx]) {
+        cut[py * U + px] = 1;
+        any = true;
+      }
+    }
+  }
+  if (!any) return { rings: [], grid: U };
+  return { rings: extractContours(cut, U).map((r) => chaikin(r, 2)), grid: U };
+}
+
 /**
  * Draw the organic board overlay: bright union of possible hiding zones clipped to the
  * circular or polygonal board, dark chopped area with a subtle diagonal hatch, smooth ink
