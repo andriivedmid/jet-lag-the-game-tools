@@ -36,6 +36,7 @@ import {
   getCard,
   minutesValue,
   sizedAt,
+  timeBonusSummary,
 } from "../data/cards";
 import { CATEGORY_META } from "../data/questions";
 import {
@@ -123,10 +124,8 @@ export default function HiderPanel() {
   const selectedCard = hand.find((c) => c.uid === selectedCardUid) ?? null;
   const size = config.size;
 
-  const timeTotal = hand.reduce((acc, c) => {
-    const def = getCard(c.defId);
-    return acc + (def.kind === "time" ? minutesValue(def, size) : 0);
-  }, 0);
+  const timeBonuses = timeBonusSummary(hand, size);
+  const timeTotal = timeBonuses.totalMin;
 
   const useMyLocation = () => {
     if (!navigator.geolocation) {
@@ -264,7 +263,14 @@ export default function HiderPanel() {
                   Your hand <span className={overBy > 0 ? "over" : ""}>{hand.length}/{handLimit}</span>
                 </h2>
                 <p>
-                  {timeTotal > 0 ? `+${timeTotal} min of time bonuses in hand` : "No time bonuses in hand yet"} · Deck {deck.length} · Discard {discard.length}
+                  {timeTotal > 0
+                    ? `+${timeTotal} min of time bonuses in hand${
+                        timeBonuses.duplicateBonusMin > 0
+                          ? ` (incl. +${timeBonuses.duplicateBonusMin} min from ${timeBonuses.duplicateCount === 1 ? "Duplicate" : `${timeBonuses.duplicateCount} Duplicates`} copying +${timeBonuses.maxTimeCardMin} min)`
+                          : ""
+                      }`
+                    : "No time bonuses in hand yet"}{" "}
+                  · Deck {deck.length} · Discard {discard.length}
                 </p>
               </div>
               <span className="hand-deck-pill">

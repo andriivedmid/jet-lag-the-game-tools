@@ -481,6 +481,29 @@ export function minutesValue(def: CardDef, size: GameSize): number {
   return def.minutes[{ small: 0, medium: 1, large: 2 }[size]];
 }
 
+/** Shared end-of-round time-bonus math so the hand, end screen and score always agree. */
+export function timeBonusSummary(
+  hand: Array<{ defId: string }>,
+  size: GameSize,
+): { timeCardMin: number; maxTimeCardMin: number; duplicateCount: number; duplicateBonusMin: number; totalMin: number } {
+  let timeCardMin = 0;
+  let maxTimeCardMin = 0;
+  let duplicateCount = 0;
+  for (const c of hand) {
+    const def = getCard(c.defId);
+    if (def.kind === "time") {
+      const m = minutesValue(def, size);
+      timeCardMin += m;
+      maxTimeCardMin = Math.max(maxTimeCardMin, m);
+    } else if (def.kind === "powerup" && def.power === "duplicate") {
+      duplicateCount++;
+    }
+  }
+  // Each unused Duplicate copies the highest time bonus in hand at the end of the round.
+  const duplicateBonusMin = duplicateCount * maxTimeCardMin;
+  return { timeCardMin, maxTimeCardMin, duplicateCount, duplicateBonusMin, totalMin: timeCardMin + duplicateBonusMin };
+}
+
 export function sizedAt(def: CardDef, value: [number, number, number] | undefined, size: GameSize, fallback = 0): number {
   if (!value) return fallback;
   return value[{ small: 0, medium: 1, large: 2 }[size]];

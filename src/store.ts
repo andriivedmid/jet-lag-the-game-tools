@@ -41,7 +41,7 @@ import {
   buildDeck,
   cardText,
   getCard,
-  minutesValue,
+  timeBonusSummary,
 } from "./data/cards";
 import {
   CATEGORY_META,
@@ -305,24 +305,10 @@ export function askBlockReason(s: PersistedState): string | null {
 
 export function scoreRound(s: PersistedState): { baseSec: number; curseBonusMin: number; cardBonusMin: number; totalSec: number } {
   if (!s.config) return { baseSec: 0, curseBonusMin: 0, cardBonusMin: 0, totalSec: 0 };
-  const size = s.config.size;
-  let sum = 0;
-  let maxTime = 0;
-  for (const c of s.hand) {
-    const def = getCard(c.defId);
-    if (def.kind === "time") {
-      const m = minutesValue(def, size);
-      sum += m;
-      maxTime = Math.max(maxTime, m);
-    }
-  }
-  for (const c of s.hand) {
-    const def = getCard(c.defId);
-    if (def.kind === "powerup" && def.power === "duplicate") sum += maxTime;
-  }
+  const { totalMin } = timeBonusSummary(s.hand, s.config.size);
   const baseSec = Math.floor(getElapsedSec(s));
   const curseBonusMin = s.bonusMinutes;
-  return { baseSec, curseBonusMin, cardBonusMin: sum, totalSec: baseSec + curseBonusMin * 60 + sum * 60 };
+  return { baseSec, curseBonusMin, cardBonusMin: totalMin, totalSec: baseSec + curseBonusMin * 60 + totalMin * 60 };
 }
 
 function drawFrom(

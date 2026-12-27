@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { baseDeckSummary, buildDeck, CARD_BY_ID, getCard } from "./cards";
+import { baseDeckSummary, buildDeck, CARD_BY_ID, getCard, timeBonusSummary } from "./cards";
 
 describe("card deck", () => {
   it("has a complete 100-card standard deck: 55 time, 21 powerups, 24 curses", () => {
@@ -42,6 +42,27 @@ describe("card deck", () => {
     const c = buildDeck("standard", 124).deck;
     expect(a).toEqual(b);
     expect(a).not.toEqual(c);
+  });
+
+  it("sums time bonuses in hand including unused Duplicates copying the best time card", () => {
+    const hand = [
+      { defId: "time-2" }, // small: 4 min
+      { defId: "time-3" }, // small: 6 min
+      { defId: "power-duplicate" },
+      { defId: "power-duplicate" },
+      { defId: "power-veto" },
+    ];
+    expect(timeBonusSummary(hand, "small")).toEqual({
+      timeCardMin: 10,
+      maxTimeCardMin: 6,
+      duplicateCount: 2,
+      duplicateBonusMin: 12,
+      totalMin: 22,
+    });
+    // Large values: time-2 = 10, time-3 = 15 → duplicate copies +15.
+    expect(timeBonusSummary(hand, "large").totalMin).toBe(10 + 15 + 15 + 15);
+    // A Duplicate with no time card in hand adds nothing.
+    expect(timeBonusSummary([{ defId: "power-duplicate" }], "medium").totalMin).toBe(0);
   });
 
   it("keeps all Expert curses blocking or rest-of-round effects valid", () => {

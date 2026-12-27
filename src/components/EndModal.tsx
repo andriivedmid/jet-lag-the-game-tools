@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Check, Clock, Copy, Crown, Flag, RotateCcw, Sparkles, Trophy, X } from "lucide-react";
-import { scoreRound, useGame } from "../store";
-import { getCard, minutesValue } from "../data/cards";
+import { useGame } from "../store";
+import { getCard, minutesValue, timeBonusSummary } from "../data/cards";
 import { SIZE_META, formatClock, formatShortDuration } from "../lib/geo";
 
 export default function EndModal() {
@@ -28,9 +28,19 @@ export default function EndModal() {
   const rank = sorted.findIndex((r) => r.id === result.id) + 1;
   const isBest = rank === 1 && sorted.length > 1;
   const timeCards = result.hand.filter((c) => getCard(c.defId).kind === "time");
-  const curseHand = result.hand.filter((c) => getCard(c.defId).kind === "curse" || getCard(c.defId).kind === "powerup");
+  const duplicateCards = result.hand.filter((c) => {
+    const d = getCard(c.defId);
+    return d.kind === "powerup" && d.power === "duplicate";
+  });
+  // Non-time cards left in hand. Unused Duplicates are deliberately not here: they copy the
+  // highest time bonus in hand and are counted in the time-bonus row/chips.
+  const curseHand = result.hand.filter((c) => {
+    const d = getCard(c.defId);
+    return d.kind === "curse" || (d.kind === "powerup" && d.power !== "duplicate");
+  });
+  const timeBonuses = timeBonusSummary(result.hand, result.size);
 
-  const shareText = `I hid for ${formatClock(result.totalSec)} in ${result.mode === "expert" ? "Expert Mode" : "Standard"} Hide + Seek (${SIZE_META[result.size].name} board, ${result.placeLabel.split(",")[0]}) — ${formatShortDuration(result.baseSec)} on the clock + ${result.curseBonusMin + result.cardBonusMin} bonus minutes. ${result.hiderName} vs ${result.seekerName}.`;
+  const shareText = `I hid for ${formatClock(result.totalSec)} in ${result.mode === "expert" ? "Expert Mode" : "Standard"} Hide + Seek (${SIZE_META[result.size].name} board, ${result.placeLabel.split(",")[0]}) — ${formatShortDuration(result.baseSec)} on the clock + ${result.curseBonusMin + timeBonuses.totalMin} bonus minutes. ${result.hiderName} vs ${result.seekerName}.`;
 
   return (
     <div className="modal-backdrop end-backdrop" onMouseDown={(e) => e.target === e.currentTarget && closeEndModal()}>
@@ -75,22 +85,27 @@ export default function EndModal() {
             <span>
               <Trophy size={15} /> Time bonuses still in hand
             </span>
-            <strong className="mono">+{result.cardBonusMin} min</strong>
+            <strong className="mono">+{timeBonuses.totalMin} min</strong>
           </div>
         </div>
 
-        {timeCards.length > 0 && (
+        {(timeCards.length > 0 || duplicateCards.length > 0) && (
           <div className="end-hand">
             <span className="end-hand-label">Time bonuses counted at the end</span>
             <div className="end-hand-chips">
               {timeCards.map((c, i) => {
                 const d = getCard(c.defId);
                 return (
-                  <span className="end-chip gold" key={i}>
+                  <span className="end-chip gold" key={`time-${i}`}>
                     {d.icon} +{minutesValue(d, result.size)} min{c.isCopy ? " · copy" : ""}
                   </span>
                 );
               })}
+              {duplicateCards.map((c, i) => (
+                <span className="end-chip gold" key={`dup-${i}`}>
+                  {getCard(c.defId).icon} Duplicate → +{timeBonuses.maxTimeCardMin} min · copies best time bonus
+                </span>
+              ))}
             </div>
           </div>
         )}
