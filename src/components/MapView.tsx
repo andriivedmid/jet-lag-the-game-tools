@@ -4,11 +4,10 @@ import "leaflet/dist/leaflet.css";
 import { Crosshair, LocateFixed, Maximize2, Minus, Navigation, Plus, X } from "lucide-react";
 import { useGame } from "../store";
 import type { MapPreview } from "../store";
-import { SIZE_META, decodeMask, formatCoord, formatDistanceMeters, haversineMeters, inCircle } from "../lib/geo";
-import { pointInBoundary } from "../lib/boundary";
+import { SIZE_META, decodeMask, formatCoord, haversineMeters } from "../lib/geo";
 import { nearestStation, stationEmoji } from "../lib/external";
 import { ordinal } from "../data/questions";
-import type { AreaOp, LatLng, Mode } from "../types";
+import type { AreaOp, LatLng } from "../types";
 
 const ADMIN_COLORS = ["#ff7a2f", "#2f6bff", "#0f9d82", "#a44cff", "#d18b00", "#e6457a", "#0095c7", "#5f8f00", "#c45a12", "#5540c7", "#1a8a5e", "#b9366a"];
 function adminColor(i: number): string {
@@ -61,50 +60,15 @@ export default function MapView() {
   const stationGroupRef = useRef<L.LayerGroup | null>(null);
   const lastHideoutFocusRef = useRef<string>("");
   const prevRoleRef = useRef(role);
-  const boardPulseRef = useRef<HTMLDivElement | null>(null);
   const seekerRef = useRef<L.Marker | null>(null);
   const hiderRef = useRef<L.Marker | null>(null);
   const hiderZoneRef = useRef<L.Circle | null>(null);
   const previewGroupRef = useRef<L.LayerGroup | null>(null);
   const [locating, setLocating] = useState(false);
   const [travelPrompt, setTravelPrompt] = useState<{ from: LatLng; to: LatLng; minutes: string } | null>(null);
-  const prevRemainingRef = useRef(board.remaining);
 
   const zoneRadiusM = SIZE_META[config.size].zoneRadiusM;
   const hasBoundary = !!config.boundary?.length;
-  // Rough percentage of the board covered by alive station zones (for the stats card only;
-  // the zones themselves are drawn as true screen-resolution circles, never a raster grid).
-  const zoneCoveragePct = useMemo(() => {
-    if (!(role === "hider" || phase === "ended")) return 0;
-    const alive = decodeMask(board.mask);
-    const liveStations = board.stations.filter((_st, i) => alive[i] === 1);
-    if (!liveStations.length) return 0;
-    const cos = Math.cos((config.center.lat * Math.PI) / 180);
-    const r2 = zoneRadiusM * zoneRadiusM;
-    const N = 40;
-    const { south, north, west, east } = board.bounds;
-    let inBoard = 0;
-    let covered = 0;
-    for (let r = 0; r < N; r++) {
-      const lat = south + ((north - south) * (r + 0.5)) / N;
-      for (let c = 0; c < N; c++) {
-        const lng = west + ((east - west) * (c + 0.5)) / N;
-        const p = { lat, lng };
-        const insideBoard = config.boundary?.length ? pointInBoundary(config.boundary, p) : inCircle(config.center, config.radiusKm, p);
-        if (!insideBoard) continue;
-        inBoard++;
-        for (const st of liveStations) {
-          const dy = (st.lat - lat) * 111195;
-          const dx = (st.lng - lng) * 111195 * cos;
-          if (dx * dx + dy * dy <= r2) {
-            covered++;
-            break;
-          }
-        }
-      }
-    }
-    return inBoard ? (covered / inBoard) * 100 : 0;
-  }, [role, phase, board.mask, board.stations, board.bounds, config.center, config.radiusKm, config.boundary, zoneRadiusM]);
   // Manually ruled-out stations also rule out their circular hiding zone: draw each such
   // zone as an inverse radar op (subtract the disc from the possible area).
   const manualZoneOps = useMemo<AreaOp[]>(() => {
@@ -128,12 +92,10 @@ export default function MapView() {
       setTravelPrompt({ from: { lat: from.lat, lng: from.lng }, to: { lat: to.lat, lng: to.lng }, minutes: "" });
     }
   }, []);
-  const remainingPct = board.total > 0 ? (board.remaining / board.total) * 100 : 0;
   const showHider = role === "hider" || phase === "ended";
   // Seekers play on the plain map (stations as dots, board outlined) without zone highlights
   // until the round ends. Hiders always see the organic zone overlay.
   const showStationAreas = role === "hider" || phase === "ended";
-  const modeMeta: Record<Mode, string> = { standard: "STANDARD", expert: "EXPERT" };
 
   // Map init
   useEffect(() => {
@@ -809,19 +771,6 @@ export default function MapView() {
     map.fitBounds(L.latLng(hider.lat, hider.lng).toBounds(zoneRadiusM * 2), { padding: [12, 12], animate: true });
   }, [role, phase, hider.lat, hider.lng, zoneRadiusM, fitBoard]);
 
-  // Pulse the progress bar whenever stations are eliminated
-  useEffect(() => {
-    if (board.remaining < prevRemainingRef.current) {
-      const el = boardPulseRef.current;
-      if (el) {
-        el.classList.remove("chop-flash");
-        void el.offsetWidth;
-        el.classList.add("chop-flash");
-      }
-    }
-    prevRemainingRef.current = board.remaining;
-  }, [board.remaining]);
-
   // Seeker marker
   useEffect(() => {
     const map = mapRef.current;
@@ -1023,31 +972,6 @@ export default function MapView() {
   return (
     <div className="map-wrap">
       <div ref={hostRef} className="leaflet-host game-map" aria-label="Live game board map" />
-
-      {/* Board stats card */}
-      <div className={`map-stats glass ${phase === "endgame" ? "endgame" : ""}`}>
-        <div className="map-stats-top">
-          <span className="map-stats-kicker">{phase === "endgame" ? "Endgame · open station zones" : "Open station zones"}</span>
-          <span className={`mini-badge ${config.mode}`}>{modeMeta[config.mode]}</span>
-        </div>
-        <div className="map-stats-main">
-          <strong>{remainingPct.toFixed(remainingPct < 10 ? 1 : 0)}%</strong>
-          <span>
-            {board.remaining} of {board.total} station zone{board.total === 1 ? "" : "s"} still open
-          </span>
-        </div>
-        <div className="map-progress">
-          <div ref={boardPulseRef} className="map-progress-fill" style={{ width: `${Math.max(1.5, remainingPct)}%` }} />
-        </div>
-        <div className="map-stats-foot">
-          <span>
-            {config.center.label.split(",")[0]} ·{" "}
-            {hasBoundary && config.boundaryAreaSqMi ? `${Math.round(config.boundaryAreaSqMi).toLocaleString()} sq mi` : `${formatDistanceMeters(config.radiusKm * 2000, config.units, 0)} across`}
-            {phase === "endgame" ? " · inside the grey hiding zone" : showStationAreas ? ` · zones cover ${Math.round(zoneCoveragePct)}% of the board` : ""}
-          </span>
-          {showHider && <span className="hider-view-tag">HIDER VIEW · secret shown</span>}
-        </div>
-      </div>
 
       {pickMode && (
         <div className="map-pick-banner">

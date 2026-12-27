@@ -687,7 +687,24 @@ h1 {
 }
 @media (max-width: 760px) {
   .playmode-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .playmode-card {
+    min-height: 64px;
+    padding: 10px 6px;
+    border-radius: 13px;
+    box-shadow: 2px 2px 0 rgba(18, 24, 38, 0.85);
+  }
+  .playmode-card .mode-name {
+    font-size: 18px;
+  }
+  .playmode-card .mode-radio {
+    margin-bottom: 0;
+  }
+  .play-role-picker,
+  .lobby-join {
+    padding: 10px;
   }
 }
 .mode-card {
@@ -2663,13 +2680,26 @@ h1 {
   color: var(--muted);
   text-align: center;
 }
-@media (max-width: 760px) {
+@media (max-width: 820px) {
   .travel-prompt {
+    position: fixed;
     top: auto;
-    bottom: 78px;
     left: 10px;
     right: 10px;
+    bottom: max(12px, env(safe-area-inset-bottom));
     width: auto;
+    max-height: calc(100dvh - 24px);
+    overflow-y: auto;
+    z-index: 2000;
+    padding: 14px 14px 13px;
+    box-shadow: 5px 5px 0 var(--ink), 0 -12px 38px rgba(18, 24, 38, 0.28);
+  }
+  .travel-prompt .travel-actions .btn {
+    padding: 11px 12px;
+  }
+  .travel-prompt .travel-input-row input {
+    font-size: 20px;
+    padding: 11px 12px;
   }
 }
 .endgame-entry {
@@ -5172,6 +5202,7 @@ h1 {
   }
   .gh-right {
     gap: 6px;
+    flex-wrap: wrap;
   }
   .role-switch button {
     padding: 7px 9px;
@@ -5297,9 +5328,25 @@ h1 {
   .gh-right {
     grid-area: right;
     display: flex;
-    justify-content: space-between;
+    flex-wrap: wrap;
+    justify-content: flex-start;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
+  }
+  .try-mode-chip {
+    display: none;
+  }
+  .lobby-chip {
+    max-width: 100%;
+    padding: 5px 8px;
+    font-size: 10px;
+  }
+  .lobby-chip .lobby-state {
+    display: none;
+  }
+  .play-role-chip {
+    padding: 5px 8px;
+    font-size: 9px;
   }
   .gh-menu-wrap {
     grid-area: menu;
