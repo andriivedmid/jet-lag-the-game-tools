@@ -412,6 +412,7 @@ export default function QuestionComposer({ def }: { def: QuestionDef }) {
   };
 
   const catMeta = CATEGORY_META[def.category];
+  const playMode = config.playMode ?? "sandbox";
   const rewardLines = rewardPreviewLines(config.mode, pending);
   const poiMeta = def.poi ? POI_META[def.poi] : null;
   const weatherMeta = def.weather ? WEATHER_META[def.weather] : null;
@@ -655,9 +656,13 @@ export default function QuestionComposer({ def }: { def: QuestionDef }) {
         <div className="ask-hint">
           <Sparkles size={15} />
           <span>
-            {autoAnswer && autoComputable
-              ? "Instant answers is on: the app answers from the hider's spot, chops the board and deals cards right away."
-              : "The question goes to the hider. Switch to Hider view to Veto, Randomize or answer truthfully."}
+            {playMode === "play"
+              ? "The question is sent to the hider's device. They see a suggested truthful answer, confirm it once they've answered you, and then draw cards. The board updates automatically."
+              : playMode === "try" && autoAnswer && autoComputable
+                ? `Try mode auto-answers from the hider's spot, chops the board and adds ${config.size === "large" ? 20 : 10} min to the clock.`
+                : autoAnswer && autoComputable
+                  ? "Instant answers is on: the app answers from the hider's spot, chops the board and deals cards right away."
+                  : "The question goes to the hider. Switch to Hider view to Veto, Randomize or answer truthfully."}
           </span>
         </div>
       )}

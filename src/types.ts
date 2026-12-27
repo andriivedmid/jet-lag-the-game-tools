@@ -1,6 +1,9 @@
 import type { BoundaryRing } from "./lib/boundary";
 
 export type Mode = "standard" | "expert";
+
+/** Top-level way to play: real two-device game, solo practice with travel time, or the free sandbox. */
+export type PlayMode = "play" | "try" | "sandbox";
 export type GameSize = "small" | "medium" | "large";
 export type Units = "imperial" | "metric";
 export type Role = "seeker" | "hider";
@@ -344,6 +347,10 @@ export interface ActiveCurse {
 
 export interface GameConfig {
   mode: Mode;
+  /** Play / Try / Sandbox (missing on old saved configs means Sandbox). */
+  playMode?: PlayMode;
+  /** In Play mode, the role chosen on this device (Seeker or Hider). */
+  playRole?: Role;
   size: GameSize;
   units: Units;
   center: LatLng & { label: string };

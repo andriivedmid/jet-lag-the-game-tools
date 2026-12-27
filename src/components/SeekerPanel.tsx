@@ -92,6 +92,8 @@ export default function SeekerPanel() {
 
   const remainingPct = board.total > 0 ? (board.remaining / board.total) * 100 : 0;
   const answeredCount = history.filter((h) => h.status === "answered").length;
+  const playMode = config.playMode ?? "sandbox";
+  const roleLocked = playMode === "play";
 
   const handlePendingAuto = async () => {
     if (!pendingQuestion) return;
@@ -156,6 +158,7 @@ export default function SeekerPanel() {
             pending={pendingQuestion}
             busy={busy}
             autoAnswer={autoAnswer}
+            playMode={playMode}
             onAuto={handlePendingAuto}
             onSwitch={() => setRole("hider")}
           />
@@ -248,9 +251,11 @@ export default function SeekerPanel() {
                 <p>
                   A curse disabled this category for the rest of the round. Pick another category — or hope for a better roll next round.
                 </p>
-                <button type="button" className="mini-btn" onClick={() => setRole("hider")}>
-                  <Eye size={13} /> View active curses
-                </button>
+                {!roleLocked && (
+                  <button type="button" className="mini-btn" onClick={() => setRole("hider")}>
+                    <Eye size={13} /> View active curses
+                  </button>
+                )}
               </div>
             ) : defs.length === 0 ? (
               <div className="empty-card">
@@ -342,12 +347,14 @@ function PendingSeekerCard({
   pending,
   busy,
   autoAnswer,
+  playMode,
   onAuto,
   onSwitch,
 }: {
   pending: PendingQuestion;
   busy: string | null;
   autoAnswer: boolean;
+  playMode: "play" | "try" | "sandbox";
   onAuto: () => void;
   onSwitch: () => void;
 }) {
@@ -381,18 +388,24 @@ function PendingSeekerCard({
           <span />
           <span />
         </div>
-        <p>The hider is checking their spot, or deciding whether to Veto or Randomize.</p>
+        <p>
+          {playMode === "play"
+            ? "Waiting for the hider to answer on their device. The map and board update automatically as soon as they confirm their suggested answer."
+            : "The hider is checking their spot, or deciding whether to Veto or Randomize."}
+        </p>
       </div>
-      <button type="button" className="btn primary wide" onClick={onSwitch}>
-        <Eye size={17} /> Switch to Hider view
-      </button>
+      {playMode !== "play" && (
+        <button type="button" className="btn primary wide" onClick={onSwitch}>
+          <Eye size={17} /> Switch to Hider view
+        </button>
+      )}
       {autoAnswer && canAuto && (
         <button type="button" className="btn ghost wide" onClick={onAuto} disabled={busy !== null}>
           {busy ? <LoaderCircle size={16} className="spin" /> : <Sparkles size={16} />}
           {busy ?? "Auto-answer from the hider's spot"}
         </button>
       )}
-      {!autoAnswer && canAuto && (
+      {!autoAnswer && canAuto && playMode !== "play" && (
         <p className="pending-tip">
           <Info size={13} /> Tip: flip on <strong>Instant answers</strong> in the header to auto-answer solo next time.
         </p>

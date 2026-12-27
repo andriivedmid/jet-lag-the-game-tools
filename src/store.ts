@@ -57,6 +57,7 @@ import {
 } from "./data/questions";
 import { computeAnswer, rewardFor } from "./lib/solver";
 import { pendingFromReplacement } from "./lib/pending";
+import { TRY_ANSWER_PENALTY_MIN } from "./data/playModes";
 
 export interface BoardState {
   /** Square bounding box around the circular board (used by overlays and map fit). */
@@ -157,6 +158,8 @@ export interface GameStore extends PersistedState {
   setCustomDistance: (v: string) => void;
   setMapPreview: (p: MapPreview | null) => void;
   setSeeker: (p: LatLng) => void;
+  /** Try mode: add real travel time (minutes) to the round clock. */
+  addTravelMinutes: (minutes: number) => void;
   setHider: (p: LatLng, opts?: { stationId?: string }) => boolean;
   toggleStationRuledOut: (stationId: string) => void;
   enterEndgame: () => boolean;
@@ -384,6 +387,9 @@ export const useGame = create<GameStore>()(
 
       newGame: (config, autoAnswer = true, stations = []) => {
         const transitTypes = normalizeTransitTypes(config.transitTypes);
+        const playMode = config.playMode ?? "sandbox";
+        // Play never auto-answers; Try always does; Sandbox follows the toggle.
+        const resolvedAutoAnswer = playMode === "play" ? false : playMode === "try" ? true : autoAnswer;
         const hasBoundary = !!config.boundary?.length;
         const inside = stations.filter(
           (s) => (hasBoundary ? pointInBoundary(config.boundary!, s) : inCircle(config.center, config.radiusKm, s)) && matchesTransitTypes(s.kind, transitTypes),
@@ -406,11 +412,11 @@ export const useGame = create<GameStore>()(
         const hiderStation = nearestStationTo(inside, config.hiderStart) ?? inside[0];
         set({
           screen: "game",
-          config: { ...config, transitTypes },
+          config: { ...config, transitTypes, playMode },
           phase: "seeking",
           endgame: null,
-          role: "seeker",
-          autoAnswer,
+          role: playMode === "play" && config.playRole === "hider" ? "hider" : "seeker",
+          autoAnswer: resolvedAutoAnswer,
           board: {
             bounds,
             stations: inside,
@@ -475,8 +481,18 @@ export const useGame = create<GameStore>()(
         });
       },
 
-      setRole: (role) => set({ role, pickMode: null }),
-      setAutoAnswer: (v) => set({ autoAnswer: v }),
+      setRole: (role) => {
+        const s = get();
+        // Play mode locks each device to its chosen side (Seeker or Hider).
+        if ((s.config?.playMode ?? "sandbox") === "play") return;
+        set({ role, pickMode: null });
+      },
+      setAutoAnswer: (v) => {
+        const playMode = get().config?.playMode ?? "sandbox";
+        if (playMode === "play") return set({ autoAnswer: false });
+        if (playMode === "try") return set({ autoAnswer: true });
+        set({ autoAnswer: v });
+      },
       setPickMode: (m) => set({ pickMode: m }),
       selectCategory: (cat) => set({ selectedCategory: cat, selectedDefId: null }),
       selectDef: (id) => set({ selectedDefId: id, mapPreview: null }),
@@ -484,6 +500,16 @@ export const useGame = create<GameStore>()(
       setMapPreview: (p) => set({ mapPreview: p }),
 
       setSeeker: (p) => set({ seeker: { lat: p.lat, lng: p.lng } }),
+
+      addTravelMinutes: (minutes) => {
+        const s = get();
+        if (!s.config || (s.config.playMode ?? "sandbox") !== "try") return;
+        const min = Number(minutes);
+        if (!Number.isFinite(min) || min <= 0) return;
+        // Adding to elapsedSec leaves any currently running clock interval intact.
+        set({ elapsedSec: s.elapsedSec + Math.round(min * 60) });
+        get().pushToast("info", `+${Math.round(min)} min travel time`, "Real travel time was added to the round clock (Try mode).");
+      },
 
       setHider: (p, opts) => {
         const s = get();
@@ -778,8 +804,10 @@ export const useGame = create<GameStore>()(
             );
           }
 
+          const tryPenaltyMin = (cfg.playMode ?? "sandbox") === "try" ? TRY_ANSWER_PENALTY_MIN[cfg.size] : 0;
           const detailParts = [computed.detail, computed.dataNote].filter(Boolean);
           if (freeQuestionUsed) detailParts.push("Curse of the Impressionable Consumer: this question was free.");
+          if (tryPenaltyMin > 0) detailParts.push(`Try mode auto-answer: +${tryPenaltyMin} min added to the round clock.`);
           const record: QuestionRecord = {
             id: uid("rec"),
             category: pq.category,
@@ -820,6 +848,7 @@ export const useGame = create<GameStore>()(
             selectedDefId: null,
             busy: null,
             mapPreview: null,
+            ...(tryPenaltyMin > 0 ? { elapsedSec: cur.elapsedSec + tryPenaltyMin * 60 } : {}),
             ...(draws.length > 0 && cur.autoAnswer ? { role: "hider" as Role } : {}),
           });
           return true;

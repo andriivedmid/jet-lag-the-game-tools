@@ -14,6 +14,7 @@ import { formatClock } from "../lib/geo";
 import { SIZE_META } from "../lib/geo";
 import { useTick } from "../hooks";
 import Logo from "./Logo";
+import LobbyChip from "./LobbyChip";
 
 export default function GameHeader() {
   const config = useGame((s) => s.config)!;
@@ -34,6 +35,8 @@ export default function GameHeader() {
   const now = getElapsedSec({ elapsedSec, clockRunning, clockStartedAt });
   const clockActive = phase === "seeking" || phase === "endgame";
   const place = config.center.label.split(",")[0];
+  const playMode = config.playMode ?? "sandbox";
+  const roleLocked = playMode === "play";
 
   const leave = () => {
     setMenuOpen(false);
@@ -54,7 +57,8 @@ export default function GameHeader() {
           <div className="gh-round-text">
             <strong>{place}</strong>
             <span>
-              {SIZE_META[config.size].name} game · Round {useGame.getState().roundNumber}
+              {playMode === "play" ? "Play" : playMode === "try" ? "Try" : "Sandbox"} · {SIZE_META[config.size].name} game · Round{" "}
+              {useGame.getState().roundNumber}
             </span>
           </div>
         </div>
@@ -90,25 +94,41 @@ export default function GameHeader() {
       </div>
 
       <div className="gh-right">
-        <button
-          type="button"
-          className={`instant-toggle ${autoAnswer ? "on" : ""}`}
-          onClick={() => setAutoAnswer(!autoAnswer)}
-          title={autoAnswer ? "Instant answers on: questions auto-answer from the hider's spot" : "Instant answers off: pass & play with Veto / Randomize"}
-        >
-          <Sparkles size={14} />
-          <span className="instant-label">Instant answers</span>
-          <span className="switch-ui small" aria-hidden="true" />
-        </button>
+        <LobbyChip />
+        {playMode === "sandbox" && (
+          <button
+            type="button"
+            className={`instant-toggle ${autoAnswer ? "on" : ""}`}
+            onClick={() => setAutoAnswer(!autoAnswer)}
+            title={autoAnswer ? "Instant answers on: questions auto-answer from the hider's spot" : "Instant answers off: pass & play with Veto / Randomize"}
+          >
+            <Sparkles size={14} />
+            <span className="instant-label">Instant answers</span>
+            <span className="switch-ui small" aria-hidden="true" />
+          </button>
+        )}
+        {playMode === "try" && (
+          <span className="try-mode-chip" title="Try mode: instant answers on; each answer adds 10/10/20 minutes and moving seekers adds travel time">
+            <Sparkles size={13} /> Try · auto answers + travel time
+          </span>
+        )}
+        {playMode === "play" && (
+          <span className={`play-role-chip ${role}`}>
+            {role === "seeker" ? <Crosshair size={13} /> : <Eye size={13} />}
+            {role === "seeker" ? "Seeker device" : "Hider device"}
+          </span>
+        )}
 
-        <div className="role-switch" role="group" aria-label="Switch view">
-          <button type="button" className={role === "seeker" ? "active seeker" : ""} onClick={() => setRole("seeker")}>
-            <Crosshair size={15} /> <span>Seeker</span>
-          </button>
-          <button type="button" className={role === "hider" ? "active hider" : ""} onClick={() => setRole("hider")}>
-            <Eye size={15} /> <span>Hider</span>
-          </button>
-        </div>
+        {!roleLocked && (
+          <div className="role-switch" role="group" aria-label="Switch view">
+            <button type="button" className={role === "seeker" ? "active seeker" : ""} onClick={() => setRole("seeker")}>
+              <Crosshair size={15} /> <span>Seeker</span>
+            </button>
+            <button type="button" className={role === "hider" ? "active hider" : ""} onClick={() => setRole("hider")}>
+              <Eye size={15} /> <span>Hider</span>
+            </button>
+          </div>
+        )}
       </div>
 
       <div className="gh-menu-wrap">

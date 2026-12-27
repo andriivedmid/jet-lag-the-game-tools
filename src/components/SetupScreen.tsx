@@ -19,8 +19,10 @@ import {
   Zap,
 } from "lucide-react";
 import { useGame } from "../store";
-import type { GameConfig, GameSize, LatLng, Mode, TransitKind, TransitStation, Units } from "../types";
+import type { GameConfig, GameSize, LatLng, Mode, PlayMode, Role, TransitKind, TransitStation, Units } from "../types";
 import { PLACE_PRESETS, type PlacePreset } from "../data/presets";
+import { PLAY_MODE_META } from "../data/playModes";
+import { joinLobby, useLobby } from "../lib/lobby";
 import { TRANSIT_FILTERS, activeStationsForTypes, normalizeTransitTypes } from "../data/transit";
 import {
   SIZE_META,
@@ -53,6 +55,8 @@ function initialConfig(prev: GameConfig | null): GameConfig {
     // around the same place, with "Use city boundary" available to switch back.
     return {
       ...prev,
+      playMode: prev.playMode ?? "play",
+      playRole: prev.playRole ?? "seeker",
       transitTypes: normalizeTransitTypes(prev.transitTypes),
       boundary: undefined,
       boundaryName: undefined,
@@ -68,6 +72,8 @@ function initialConfig(prev: GameConfig | null): GameConfig {
   const radiusKm = SIZE_META.small.defaultRadiusKm;
   return {
     mode: "expert",
+    playMode: "play",
+    playRole: "seeker",
     size: "small",
     units: "imperial",
     center,
@@ -120,6 +126,14 @@ export default function SetupScreen() {
 
   const [cfg, setCfg] = useState<GameConfig>(() => initialConfig(prevConfig));
   const [autoAnswer, setAutoAnswer] = useState(true);
+  const [joinCode, setJoinCode] = useState(() => {
+    try {
+      return (new URLSearchParams(window.location.search).get("lobby") ?? "").trim().toUpperCase();
+    } catch {
+      return "";
+    }
+  });
+  const lobby = useLobby();
   const [pickTarget, setPickTarget] = useState<SetupTarget>(null);
   const [fitKey, setFitKey] = useState(() => `${cfg.center.lat.toFixed(3)},${cfg.center.lng.toFixed(3)}`);
   const [query, setQuery] = useState("");
@@ -375,6 +389,8 @@ export default function SetupScreen() {
     [],
   );
 
+
+
   // Load transit stations whenever the board (city boundary or circle) changes.
   // Changing city/board aborts the previous Overpass request instead of leaving it running.
   useEffect(() => {
@@ -621,14 +637,17 @@ export default function SetupScreen() {
       else pushToast("error", "Pick a valid hideout station");
       return;
     }
+    const playMode = cfg.playMode ?? "sandbox";
     newGame(
       {
         ...cfg,
+        playMode,
+        playRole: playMode === "play" ? cfg.playRole ?? "seeker" : undefined,
         hiderStart: { lat: hiderStation.lat, lng: hiderStation.lng },
         hiderName: cfg.hiderName.trim() || "Hider",
         seekerName: cfg.seekerName.trim() || "Seekers",
       },
-      autoAnswer,
+      playMode === "try" ? true : playMode === "play" ? false : autoAnswer,
       stations,
     );
   }
@@ -671,6 +690,103 @@ export default function SetupScreen() {
           <section className="setup-section">
             <div className="section-head">
               <span className="step-num">01</span>
+              <div>
+                <h2>Choose how to play</h2>
+                <p>Play a real two-device round with lobbies, practise solo with travel time, or use the original sandbox.</p>
+              </div>
+            </div>
+            <div className="playmode-grid">
+              {(["play", "try", "sandbox"] as PlayMode[]).map((pm) => {
+                const meta = PLAY_MODE_META[pm];
+                const active = (cfg.playMode ?? "play") === pm;
+                return (
+                  <button
+                    type="button"
+                    key={pm}
+                    className={`playmode-card ${pm} ${active ? "selected" : ""}`}
+                    onClick={() => update({ playMode: pm })}
+                    aria-pressed={active}
+                  >
+                    <span className="mode-radio">{active && <Check size={13} strokeWidth={3.5} />}</span>
+                    <span className="mode-kicker">{meta.kicker}</span>
+                    <span className="mode-name">{meta.name}</span>
+                    <span className="mode-blurb">{meta.blurb}</span>
+                    <span className="mode-points">
+                      {meta.points.map((p) => (
+                        <em key={p}>{p}</em>
+                      ))}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+            {(cfg.playMode ?? "play") === "play" && (
+              <div className="play-role-picker">
+                <div>
+                  <strong>This device plays as</strong>
+                  <p>
+                    Each side only gets its own screen — no role switching and no instant answers. Start the round to open a lobby, then the other player joins with
+                    the lobby code from their own browser or device.
+                  </p>
+                </div>
+                <div className="units-toggle role" role="group" aria-label="Your role in Play mode">
+                  {(["seeker", "hider"] as Role[]).map((r) => (
+                    <button
+                      type="button"
+                      key={r}
+                      className={(cfg.playRole ?? "seeker") === r ? "active" : ""}
+                      onClick={() => update({ playRole: r })}
+                    >
+                      {r === "seeker" ? "Seeker" : "Hider"}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+            {(cfg.playMode ?? "play") === "play" && (
+              <div className="lobby-join">
+                <div>
+                  <strong>Join a friend&apos;s lobby</strong>
+                  <p>
+                    The host starts a Play round and shares the 5-character lobby code (or invite link). You join on your own browser/device as the{" "}
+                    <em>other</em> role and the game syncs automatically.
+                  </p>
+                </div>
+                <div className="lobby-join-row">
+                  <input
+                    type="text"
+                    value={joinCode}
+                    onChange={(e) => setJoinCode(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 8))}
+                    placeholder="CODE"
+                    aria-label="Lobby code"
+                    maxLength={8}
+                  />
+                  <button
+                    type="button"
+                    className="btn dark"
+                    disabled={joinCode.trim().length < 4 || lobby.status === "joining"}
+                    onClick={() => joinLobby(joinCode)}
+                  >
+                    {lobby.status === "joining" && lobby.mode === "guest" ? "Connecting…" : "Join lobby"}
+                  </button>
+                </div>
+                {lobby.mode === "guest" && lobby.status === "error" && lobby.error && <div className="inline-warn">{lobby.error}</div>}
+              </div>
+            )}
+            {(cfg.playMode ?? "play") === "try" && (
+              <div className="mode-note try">
+                <Info size={14} />
+                <span>
+                  Try mode: instant answers are always on. Every auto-answered question adds <strong>+10 min</strong> (Small/Medium) or <strong>+20 min</strong>{" "}
+                  (Large) to the clock, and every time you move the seekers you add the real travel time (use the Google Maps link or enter it yourself).
+                </span>
+              </div>
+            )}
+          </section>
+
+          <section className="setup-section">
+            <div className="section-head">
+              <span className="step-num">02</span>
               <div>
                 <h2>Choose the ruleset</h2>
                 <p>Two ways to play. Same board, very different pressure.</p>
@@ -716,7 +832,7 @@ export default function SetupScreen() {
 
           <section className="setup-section">
             <div className="section-head">
-              <span className="step-num">02</span>
+              <span className="step-num">03</span>
               <div>
                 <h2>Pick the playing area</h2>
                 <p>Boards are circular by default — pick a city preset or search any point to drop a circle. Use the <strong>Use city boundary</strong> button to play across the whole city boundary instead (size auto-selected).</p>
@@ -1034,7 +1150,7 @@ export default function SetupScreen() {
 
           <section className="setup-section">
             <div className="section-head">
-              <span className="step-num">03</span>
+              <span className="step-num">04</span>
               <div>
                 <h2>Place the players</h2>
                 <p>
@@ -1109,14 +1225,28 @@ export default function SetupScreen() {
               </div>
             </div>
 
-            <label className="answer-mode">
-              <input type="checkbox" checked={autoAnswer} onChange={(e) => setAutoAnswer(e.target.checked)} />
-              <span className="switch-ui" aria-hidden="true" />
-              <span>
-                <strong>Instant answers</strong>
-                <em>Best for solo play: questions auto-answer from the hider&apos;s station, cut the playable area and deal cards straight away. Turn off for pass-and-play with Veto / Randomize.</em>
-              </span>
-            </label>
+            {(cfg.playMode ?? "play") === "sandbox" ? (
+              <label className="answer-mode">
+                <input type="checkbox" checked={autoAnswer} onChange={(e) => setAutoAnswer(e.target.checked)} />
+                <span className="switch-ui" aria-hidden="true" />
+                <span>
+                  <strong>Instant answers</strong>
+                  <em>Best for solo play: questions auto-answer from the hider&apos;s station, cut the playable area and deal cards straight away. Turn off for pass-and-play with Veto / Randomize.</em>
+                </span>
+              </label>
+            ) : (
+              <div className="answer-mode locked">
+                <span className="switch-ui" aria-hidden="true" />
+                <span>
+                  <strong>Instant answers: {(cfg.playMode ?? "play") === "try" ? "always on" : "off"}</strong>
+                  <em>
+                    {(cfg.playMode ?? "play") === "try"
+                      ? "Try mode answers automatically from the hider's spot and adds the answer-time penalty to the clock."
+                      : "In Play mode the seekers ask and wait; the hider gets the question on their own device, confirms the suggested answer, then draws cards."}
+                  </em>
+                </span>
+              </div>
+            )}
           </section>
 
           <div className="start-cta">

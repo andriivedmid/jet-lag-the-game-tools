@@ -8,7 +8,7 @@ import { SIZE_META, decodeMask, formatCoord, formatDistanceMeters, haversineMete
 import { pointInBoundary } from "../lib/boundary";
 import { nearestStation, stationEmoji } from "../lib/external";
 import { ordinal } from "../data/questions";
-import type { AreaOp, Mode } from "../types";
+import type { AreaOp, LatLng, Mode } from "../types";
 
 const ADMIN_COLORS = ["#ff7a2f", "#2f6bff", "#0f9d82", "#a44cff", "#d18b00", "#e6457a", "#0095c7", "#5f8f00", "#c45a12", "#5540c7", "#1a8a5e", "#b9366a"];
 function adminColor(i: number): string {
@@ -67,6 +67,7 @@ export default function MapView() {
   const hiderZoneRef = useRef<L.Circle | null>(null);
   const previewGroupRef = useRef<L.LayerGroup | null>(null);
   const [locating, setLocating] = useState(false);
+  const [travelPrompt, setTravelPrompt] = useState<{ from: LatLng; to: LatLng; minutes: string } | null>(null);
   const prevRemainingRef = useRef(board.remaining);
 
   const zoneRadiusM = SIZE_META[config.size].zoneRadiusM;
@@ -115,6 +116,18 @@ export default function MapView() {
   }, [board.manualRuledOut, board.stations, zoneRadiusM]);
   const allAreaOps = useMemo(() => [...(board.areaOps ?? []), ...manualZoneOps], [board.areaOps, manualZoneOps]);
   const canManuallyRule = role === "seeker" && phase === "seeking";
+
+  // Moving the seekers: in Try mode, ask for the real travel time (Google Maps or manual)
+  // and add it to the round clock. In other modes the marker simply moves.
+  const moveSeekers = useCallback((to: LatLng) => {
+    const st = useGame.getState();
+    const from = st.seeker;
+    if (Math.abs(from.lat - to.lat) < 1e-9 && Math.abs(from.lng - to.lng) < 1e-9) return;
+    st.setSeeker(to);
+    if ((st.config?.playMode ?? "sandbox") === "try" && haversineMeters(from, to) > 2) {
+      setTravelPrompt({ from: { lat: from.lat, lng: from.lng }, to: { lat: to.lat, lng: to.lng }, minutes: "" });
+    }
+  }, []);
   const remainingPct = board.total > 0 ? (board.remaining / board.total) * 100 : 0;
   const showHider = role === "hider" || phase === "ended";
   // Seekers play on the plain map (stations as dots, board outlined) without zone highlights
@@ -172,7 +185,7 @@ export default function MapView() {
       const st = useGame.getState();
       const p = { lat: e.latlng.lat, lng: e.latlng.lng };
       if (st.pickMode === "seeker") {
-        st.setSeeker(p);
+        moveSeekers(p);
         st.setPickMode(null);
       } else if (st.pickMode === "hider") {
         const ok = st.setHider(p);
@@ -811,7 +824,7 @@ export default function MapView() {
       const m = L.marker([seeker.lat, seeker.lng], { icon: SEEKER_ICON, draggable: true, zIndexOffset: 1000 }).addTo(map);
       m.on("dragend", () => {
         const ll = m.getLatLng();
-        useGame.getState().setSeeker({ lat: ll.lat, lng: ll.lng });
+        moveSeekers({ lat: ll.lat, lng: ll.lng });
       });
       seekerRef.current = m;
     } else {
@@ -971,7 +984,7 @@ export default function MapView() {
         const p = { lat: pos.coords.latitude, lng: pos.coords.longitude };
         const st = useGame.getState();
         if (st.role === "seeker") {
-          st.setSeeker(p);
+          moveSeekers(p);
           st.pushToast("success", "Seekers moved to your location", formatCoord(p));
         } else {
           const before = st.hider;
@@ -1139,6 +1152,53 @@ export default function MapView() {
           <Crosshair size={17} />
         </button>
       </div>
+
+      {travelPrompt && (
+        <div className="travel-prompt glass" role="dialog" aria-label="Travel time">
+          <span className="travel-kicker">TRY MODE · TRAVEL TIME</span>
+          <strong>How long did it take to travel?</strong>
+          <p className="travel-route">
+            {formatCoord(travelPrompt.from)} → {formatCoord(travelPrompt.to)}
+          </p>
+          <a
+            className="travel-maps-link"
+            target="_blank"
+            rel="noreferrer"
+            href={`https://www.google.com/maps/dir/?api=1&origin=${travelPrompt.from.lat},${travelPrompt.from.lng}&destination=${travelPrompt.to.lat},${travelPrompt.to.lng}&travelmode=transit`}
+          >
+            Open Google Maps directions ↗
+          </a>
+          <div className="travel-input-row">
+            <input
+              type="number"
+              min={0}
+              step="any"
+              value={travelPrompt.minutes}
+              autoFocus
+              onChange={(e) => setTravelPrompt((p) => (p ? { ...p, minutes: e.target.value } : p))}
+              placeholder="Minutes"
+              aria-label="Travel time in minutes"
+            />
+            <span>minutes</span>
+          </div>
+          <div className="travel-actions">
+            <button
+              type="button"
+              className="btn primary"
+              disabled={!Number.isFinite(Number(travelPrompt.minutes)) || Number(travelPrompt.minutes) <= 0}
+              onClick={() => {
+                useGame.getState().addTravelMinutes(Number(travelPrompt.minutes));
+                setTravelPrompt(null);
+              }}
+            >
+              Add to clock
+            </button>
+            <button type="button" className="btn ghost" onClick={() => setTravelPrompt(null)}>
+              Skip
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

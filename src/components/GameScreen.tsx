@@ -2,6 +2,7 @@ import { useEffect } from "react";
 import { LoaderCircle } from "lucide-react";
 import { useGame } from "../store";
 import { prefetchAdminData } from "../lib/external";
+import { hostLobby, useLobby } from "../lib/lobby";
 import GameHeader from "./GameHeader";
 import HiderPanel from "./HiderPanel";
 import MapView from "./MapView";
@@ -23,6 +24,18 @@ export default function GameScreen() {
     void prefetchAdminData(board.stations, board.bounds, seeker, config.center);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [board?.stations, board?.bounds, config?.center.lat, config?.center.lng]);
+
+  // Play mode: the device whose role matches the chosen Play role hosts the lobby; the
+  // guest joins from the invite link and gets the opposite role automatically.
+  useEffect(() => {
+    if (!config || !board) return;
+    if ((config.playMode ?? "sandbox") !== "play") return;
+    const hostRole = config.playRole ?? "seeker";
+    if (role !== hostRole) return;
+    const lobby = useLobby.getState();
+    if (lobby.mode === "host" || lobby.mode === "guest") return;
+    hostLobby();
+  }, [config, board, role]);
 
   if (!board) return null;
   return (

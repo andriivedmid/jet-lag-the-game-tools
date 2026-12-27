@@ -120,6 +120,7 @@ export default function HiderPanel() {
   const [locating, setLocating] = useState(false);
 
   const handLimit = handLimitOf({ flags });
+  const playMode = config.playMode ?? "sandbox";
   const overBy = Math.max(0, hand.length - handLimit);
   const selectedCard = hand.find((c) => c.uid === selectedCardUid) ?? null;
   const size = config.size;
@@ -400,9 +401,11 @@ export default function HiderPanel() {
 
         {(phase === "seeking" || phase === "endgame") && draws.length === 0 && !pendingQuestion && (
           <section className="end-section">
-            <button type="button" className="btn ghost wide back-to-seek" onClick={() => setRole("seeker")}>
-              <Eye size={16} /> Back to Seeker view
-            </button>
+            {playMode !== "play" && (
+              <button type="button" className="btn ghost wide back-to-seek" onClick={() => setRole("seeker")}>
+                <Eye size={16} /> Back to Seeker view
+              </button>
+            )}
             <div className="end-row">
               <button type="button" className="btn dark" onClick={() => endRound("found")}>
                 <Flag size={15} /> Seekers found me — end round
@@ -444,6 +447,7 @@ function HiderPendingCard({ pending }: { pending: PendingQuestion }) {
   const answerPending = useGame((s) => s.answerPending);
   const vetoPending = useGame((s) => s.vetoPending);
   const randomizePending = useGame((s) => s.randomizePending);
+  const playMode = config.playMode ?? "sandbox";
 
   const manual = pendingUsesManualInput(pending);
   const options = manual ? manualAnswerOptions(pending) : [];
@@ -534,7 +538,7 @@ function HiderPendingCard({ pending }: { pending: PendingQuestion }) {
                 }}
               >
                 {isBusy && i === 0 ? <LoaderCircle size={16} className="spin" /> : i === 0 ? <Check size={16} /> : <X size={16} />}
-                {busy ?? opt.label}
+                {busy ?? (playMode === "play" ? `${opt.label} · confirm & draw cards` : opt.label)}
               </button>
             ))}
           </div>
@@ -560,7 +564,9 @@ function HiderPendingCard({ pending }: { pending: PendingQuestion }) {
           )}
           {preview.data && (
             <div className={`answer-reveal ${preview.data.negative ? "negative" : "positive"}`}>
-              <span className="answer-kicker">TRUTHFUL ANSWER FROM YOUR LOCATION</span>
+              <span className="answer-kicker">
+                {playMode === "play" ? "SUGGESTED ANSWER — TELL THE SEEKERS, THEN CONFIRM" : playMode === "try" ? "AUTO ANSWER FROM YOUR LOCATION (TRY MODE)" : "TRUTHFUL ANSWER FROM YOUR LOCATION"}
+              </span>
               <strong>{preview.data.label}</strong>
               <p>{preview.data.detail}</p>
               {preview.data.dataNote && <p className="answer-fine">{preview.data.dataNote}</p>}
@@ -576,7 +582,10 @@ function HiderPendingCard({ pending }: { pending: PendingQuestion }) {
             }}
           >
             {isBusy ? <LoaderCircle size={17} className="spin" /> : <Check size={17} />}
-            {busy ?? "Answer truthfully — chop the board & draw cards"}
+            {busy ??
+              (playMode === "play"
+                ? "Confirm I answered the seekers — chop board & draw cards"
+                : "Confirm answer — chop the board & draw cards")}
           </button>
         </>
       )}

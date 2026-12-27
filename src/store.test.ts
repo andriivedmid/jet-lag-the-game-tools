@@ -833,6 +833,59 @@ describe("curses & power-ups", () => {
   });
 });
 
+describe("play modes", () => {
+  it("Play mode locks the chosen side (seeker or hider) and never auto-answers", () => {
+    const ok = useGame.getState().newGame(config({ playMode: "play", playRole: "hider" }), true, STATIONS);
+    expect(ok).toBe(true);
+    let s = useGame.getState();
+    expect(s.role).toBe("hider");
+    expect(s.autoAnswer).toBe(false);
+    s.setRole("seeker");
+    expect(useGame.getState().role).toBe("hider"); // role locked in Play mode
+    s.setAutoAnswer(true);
+    expect(useGame.getState().autoAnswer).toBe(false);
+
+    useGame.getState().resetToSetup();
+    useGame.getState().newGame(config({ playMode: "play", playRole: "seeker" }), true, STATIONS);
+    s = useGame.getState();
+    expect(s.role).toBe("seeker");
+    expect(s.autoAnswer).toBe(false);
+    s.setRole("hider");
+    expect(useGame.getState().role).toBe("seeker");
+  });
+
+  it("Try mode forces instant answers on and adds 10 min (Small/Medium) or 20 min (Large) per auto-answered question", async () => {
+    start({ playMode: "try" }, false);
+    useGame.getState().pauseClock();
+    expect(useGame.getState().autoAnswer).toBe(true);
+    const before = useGame.getState().elapsedSec;
+    await askAndAnswer(def("standard", "small", "radar", "1 mi"));
+    const s = useGame.getState();
+    expect(s.elapsedSec - before).toBe(10 * 60);
+    expect(s.history[0].detail).toContain("+10 min");
+    expect(s.autoAnswer).toBe(true);
+    s.setAutoAnswer(false);
+    expect(useGame.getState().autoAnswer).toBe(true);
+  });
+
+  it("Try mode adds real travel minutes to the clock; Sandbox ignores travel time", () => {
+    start({ playMode: "try" }, false);
+    useGame.getState().pauseClock();
+    useGame.setState({ elapsedSec: 100 });
+    useGame.getState().addTravelMinutes(18.5);
+    expect(useGame.getState().elapsedSec).toBe(100 + Math.round(18.5 * 60));
+    useGame.getState().addTravelMinutes(-5);
+    expect(useGame.getState().elapsedSec).toBe(100 + Math.round(18.5 * 60));
+
+    useGame.getState().resetToSetup();
+    start({ playMode: "sandbox" }, false);
+    useGame.getState().pauseClock();
+    useGame.setState({ elapsedSec: 100 });
+    useGame.getState().addTravelMinutes(20);
+    expect(useGame.getState().elapsedSec).toBe(100);
+  });
+});
+
 describe("endgame", () => {
   it("requires the seekers' exact location to be inside the hider's hiding zone, then clears all questions and saves that spot", async () => {
     start({}, false);
