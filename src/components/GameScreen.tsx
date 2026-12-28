@@ -2,7 +2,7 @@ import { useEffect } from "react";
 import { LoaderCircle } from "lucide-react";
 import { useGame } from "../store";
 import { prefetchAdminData } from "../lib/external";
-import { hostLobby, useLobby } from "../lib/lobby";
+import { ensureLobbyForGame, reconnectLobbyIfNeeded } from "../lib/lobby";
 import GameHeader from "./GameHeader";
 import HiderPanel from "./HiderPanel";
 import MapView from "./MapView";
@@ -26,26 +26,37 @@ export default function GameScreen() {
   }, [board?.stations, board?.bounds, config?.center.lat, config?.center.lng]);
 
   // Play mode: auto-pause the clock once a pending question's answer window expires.
+  // Also runs immediately when the phone wakes / tab becomes visible again, so a deadline
+  // that passed while both phones were off is applied (frozen at the deadline) right away.
   useEffect(() => {
     const tick = () => {
       useGame.getState().checkAnswerWindow();
+      reconnectLobbyIfNeeded();
+    };
+    const onVisible = () => {
+      if (typeof document === "undefined" || document.visibilityState === "visible") tick();
     };
     tick();
     const id = setInterval(tick, 500);
-    return () => clearInterval(id);
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("focus", tick);
+    window.addEventListener("pageshow", tick);
+    window.addEventListener("online", tick);
+    return () => {
+      clearInterval(id);
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("focus", tick);
+      window.removeEventListener("pageshow", tick);
+      window.removeEventListener("online", tick);
+    };
   }, []);
 
-  // Play and Try are two-device modes: the device whose role matches the chosen role hosts
-  // the lobby; the guest joins from the invite link and gets the opposite role automatically.
+  // Play and Try are two-device modes: the host device opens (or resumes) the lobby, the
+  // guest device joins/resumes the saved lobby code. Survives phones being turned off and
+  // the app being reopened.
   useEffect(() => {
     if (!config || !board) return;
-    const mode = config.playMode ?? "sandbox";
-    if (mode !== "play" && mode !== "try") return;
-    const hostRole = config.playRole ?? "seeker";
-    if (role !== hostRole) return;
-    const lobby = useLobby.getState();
-    if (lobby.mode === "host" || lobby.mode === "guest") return;
-    hostLobby();
+    ensureLobbyForGame();
   }, [config, board, role]);
 
   if (!board) return null;

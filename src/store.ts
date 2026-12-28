@@ -847,8 +847,22 @@ export const useGame = create<GameStore>()(
             );
           }
 
-          const resumeFromQuestion = cur.pausedForQuestion && (cur.phase === "seeking" || cur.phase === "endgame");
-          const tryPenaltyMin = (cfg.playMode ?? "sandbox") === "try" ? TRY_ANSWER_PENALTY_MIN[cfg.size] : 0;
+          const curPlayMode = cfg.playMode ?? "sandbox";
+          // Play mode: if the answer arrives after the answer window expired but before the
+          // interval ticked (e.g. phones were off), freeze the clock at the deadline first.
+          const deadlinePassed =
+            curPlayMode === "play" &&
+            cur.pendingQuestion !== null &&
+            cur.pendingPauseAt !== null &&
+            cur.clockRunning &&
+            cur.clockStartedAt !== null &&
+            Date.now() >= cur.pendingPauseAt;
+          const frozenAtDeadline = deadlinePassed
+            ? Math.floor(cur.elapsedSec + Math.max(0, (cur.pendingPauseAt! - cur.clockStartedAt!) / 1000))
+            : cur.elapsedSec;
+          const resumeFromQuestion = (cur.pausedForQuestion || deadlinePassed) && (cur.phase === "seeking" || cur.phase === "endgame");
+          const tryPenaltyMin = curPlayMode === "try" ? TRY_ANSWER_PENALTY_MIN[cfg.size] : 0;
+          const nextElapsed = frozenAtDeadline + tryPenaltyMin * 60;
           const detailParts = [computed.detail, computed.dataNote].filter(Boolean);
           if (freeQuestionUsed) detailParts.push("Curse of the Impressionable Consumer: this question was free.");
           if (tryPenaltyMin > 0) detailParts.push(`Try mode auto-answer: +${tryPenaltyMin} min added to the round clock.`);
@@ -894,8 +908,11 @@ export const useGame = create<GameStore>()(
             selectedDefId: null,
             busy: null,
             mapPreview: null,
-            ...(tryPenaltyMin > 0 ? { elapsedSec: cur.elapsedSec + tryPenaltyMin * 60 } : {}),
-            ...(resumeFromQuestion ? { clockRunning: true, clockStartedAt: Date.now() } : {}),
+            ...(resumeFromQuestion
+              ? { elapsedSec: nextElapsed, clockRunning: true, clockStartedAt: Date.now() }
+              : tryPenaltyMin > 0
+                ? { elapsedSec: nextElapsed }
+                : {}),
             // Only Sandbox auto-switches devices to the hider to manage the draw; Play and
             // Try are two-device modes where the hider's own device picks the cards.
             ...(draws.length > 0 && cur.autoAnswer && (cfg.playMode ?? "sandbox") === "sandbox" ? { role: "hider" as Role } : {}),
@@ -944,7 +961,13 @@ export const useGame = create<GameStore>()(
           reward: null,
           atSec: Math.floor(getElapsedSec(s)),
         };
-        const resumeFromQuestion = s.pausedForQuestion && (s.phase === "seeking" || s.phase === "endgame");
+        const playMode = s.config?.playMode ?? "sandbox";
+        const deadlinePassed =
+          playMode === "play" && s.pendingPauseAt !== null && s.clockRunning && s.clockStartedAt !== null && Date.now() >= s.pendingPauseAt;
+        const frozenAtDeadline = deadlinePassed
+          ? Math.floor(s.elapsedSec + Math.max(0, (s.pendingPauseAt! - s.clockStartedAt!) / 1000))
+          : s.elapsedSec;
+        const resumeFromQuestion = (s.pausedForQuestion || deadlinePassed) && (s.phase === "seeking" || s.phase === "endgame");
         set({
           hand,
           discard: card && !keepCard ? [...s.discard, card.defId] : s.discard,
@@ -955,7 +978,7 @@ export const useGame = create<GameStore>()(
           history: [...s.history, record],
           busy: null,
           mapPreview: null,
-          ...(resumeFromQuestion ? { clockRunning: true, clockStartedAt: Date.now() } : {}),
+          ...(resumeFromQuestion ? { elapsedSec: frozenAtDeadline, clockRunning: true, clockStartedAt: Date.now() } : {}),
         });
         get().pushToast(
           "info",
@@ -1026,7 +1049,12 @@ export const useGame = create<GameStore>()(
           atSec: Math.floor(getElapsedSec(s)),
         };
         const isPlay = (cfg.playMode ?? "sandbox") === "play";
-        const resumeFromDeadline = isPlay && s.pausedForQuestion;
+        const deadlinePassed =
+          isPlay && s.pendingPauseAt !== null && s.clockRunning && s.clockStartedAt !== null && Date.now() >= s.pendingPauseAt;
+        const frozenAtDeadline = deadlinePassed
+          ? Math.floor(s.elapsedSec + Math.max(0, (s.pendingPauseAt! - s.clockStartedAt!) / 1000))
+          : s.elapsedSec;
+        const resumeFromDeadline = isPlay && (s.pausedForQuestion || deadlinePassed);
         const nowClockRunning = resumeFromDeadline ? true : s.clockRunning;
         const pendingPauseAt = isPlay && nowClockRunning ? Date.now() + ANSWER_WINDOW_MIN[cfg.size] * 60_000 : null;
         set({
@@ -1037,7 +1065,7 @@ export const useGame = create<GameStore>()(
           pendingPauseAt,
           // Try stays paused for the replacement; Play gets a fresh 10/10/20 answer window.
           pausedForQuestion: isPlay ? false : s.pausedForQuestion,
-          ...(resumeFromDeadline ? { clockRunning: true, clockStartedAt: Date.now() } : {}),
+          ...(resumeFromDeadline ? { elapsedSec: frozenAtDeadline, clockRunning: true, clockStartedAt: Date.now() } : {}),
           history: [...s.history, record],
           busy: null,
           mapPreview: null,

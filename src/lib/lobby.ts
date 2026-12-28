@@ -34,6 +34,37 @@ export const useLobby = create<LobbyState>(() => ({
 const BROKERS = ["wss://broker.emqx.io:8084/mqtt", "wss://broker.hivemq.com:8884/mqtt", "wss://test.mosquitto.org:8081/mqtt"];
 const TOPIC_PREFIX = "hsc/play/v1/";
 const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+const SESSION_KEY = "hsc-lobby-session-v1";
+
+interface LobbySession {
+  mode: LobbyMode;
+  code: string;
+}
+
+function readSession(): LobbySession | null {
+  try {
+    if (typeof localStorage === "undefined") return null;
+    const raw = localStorage.getItem(SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<LobbySession> | null;
+    if (!parsed || (parsed.mode !== "host" && parsed.mode !== "guest") || typeof parsed.code !== "string" || parsed.code.length < 4) return null;
+    return { mode: parsed.mode, code: parsed.code };
+  } catch {
+    return null;
+  }
+}
+
+function writeSession(session: LobbySession | null): void {
+  try {
+    if (typeof localStorage === "undefined") return;
+    if (session) localStorage.setItem(SESSION_KEY, JSON.stringify(session));
+    else localStorage.removeItem(SESSION_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+let sessionWasConnected = false;
 
 let client: MqttClient | null = null;
 let activeTopic = "";
@@ -178,8 +209,12 @@ function clearTimers(): void {
   }
 }
 
-function resetLobby(error: string | null = null): void {
+function resetLobby(error: string | null = null, clearSession = false): void {
   clearTimers();
+  if (clearSession) {
+    writeSession(null);
+    sessionWasConnected = false;
+  }
   const oldClient = client;
   const oldTopic = activeTopic;
   const wasHost = useLobby.getState().mode === "host";
@@ -289,6 +324,7 @@ async function onMessage(topic: string, payload: Uint8Array | string): Promise<v
       clearTimeout(joinTimeout);
       joinTimeout = null;
     }
+    sessionWasConnected = true;
     useLobby.setState({ status: "connected", connected: true, error: null });
     // Clean the invite parameter so returning to setup later doesn't auto-rejoin the old room.
     try {
@@ -305,12 +341,14 @@ async function onMessage(topic: string, payload: Uint8Array | string): Promise<v
 
   // Host
   if (msg.type === "hello") {
+    sessionWasConnected = true;
     useLobby.setState({ status: "connected", connected: true, error: null });
     // Reply immediately with the current retained snapshot.
     scheduleBroadcast(true);
     return;
   }
   if (msg.type === "update" && msg.state) {
+    sessionWasConnected = true;
     useLobby.setState({ status: "connected", connected: true, error: null });
     applyRemoteState(msg.state, true);
     // Refresh the retained snapshot so later joins/refreshes see the guest's latest state.
@@ -399,12 +437,20 @@ function connectBroker(code: string, onReady: (c: MqttClient) => void, onFailure
   }, 12000);
 }
 
-/** Host a Play/Try round: creates a room code and waits for the other device. */
-export function hostLobby(): void {
+/** Host a Play/Try round: creates (or resumes) a room code and waits for the other device. */
+export function hostLobby(inputCode?: string): void {
   const current = useLobby.getState();
-  if (current.mode === "host" && current.code && client) return;
+  if (current.mode === "host" && current.code && client && current.status !== "error") return;
+  const saved = readSession();
+  const code = (
+    inputCode ??
+    (current.mode === "host" && current.code ? current.code : saved?.mode === "host" ? saved.code : makeCode())
+  )
+    .trim()
+    .toUpperCase();
   resetLobby();
-  const code = makeCode();
+  sessionWasConnected = false;
+  writeSession({ mode: "host", code });
   useLobby.setState({ mode: "host", code, status: "starting", connected: false, error: null });
   connectBroker(
     code,
@@ -433,6 +479,8 @@ export function joinLobby(rawCode: string): void {
     return;
   }
   resetLobby();
+  sessionWasConnected = false;
+  writeSession({ mode: "guest", code });
   useLobby.setState({ mode: "guest", code, status: "joining", connected: false, error: null });
   connectBroker(
     code,
@@ -464,7 +512,46 @@ function failJoin(code: string): void {
 }
 
 export function leaveLobby(): void {
-  resetLobby();
+  resetLobby(null, true);
+}
+
+/** Called before starting a brand-new round so the new game gets a fresh lobby code. */
+export function clearLobbySession(): void {
+  writeSession(null);
+  sessionWasConnected = false;
+}
+
+/** Resume (or start) the right lobby for a two-device round in the game screen. */
+export function ensureLobbyForGame(): void {
+  const g = useGame.getState();
+  const cfg = g.config;
+  if (!cfg || !g.board) return;
+  const mode = cfg.playMode ?? "sandbox";
+  if (mode !== "play" && mode !== "try") return;
+  const hostRole: Role = cfg.playRole === "hider" ? "hider" : "seeker";
+  const cur = useLobby.getState();
+  if (g.role === hostRole) {
+    if (cur.mode === "host" && cur.code && client && cur.status !== "error") return;
+    const saved = readSession();
+    hostLobby(cur.mode === "host" && cur.code ? cur.code : saved?.mode === "host" ? saved.code : undefined);
+  } else {
+    if (cur.mode === "guest" && cur.code && client && cur.status !== "error") return;
+    const saved = readSession();
+    if (saved?.mode === "guest") {
+      joinLobby(saved.code);
+      // Auto-retry on wake/focus until the host has reconnected to the same room code.
+      sessionWasConnected = true;
+    }
+  }
+}
+
+/** Auto-reconnect after a phone wakes / connection drops (same room code, same session). */
+export function reconnectLobbyIfNeeded(): void {
+  const cur = useLobby.getState();
+  if (cur.status !== "error" || !cur.mode || !cur.code) return;
+  if (cur.mode === "guest" && !sessionWasConnected) return;
+  if (cur.mode === "host") hostLobby(cur.code);
+  else joinLobby(cur.code);
 }
 
 // Broadcast every shared game change (coalesced to one message per tick).
@@ -480,5 +567,5 @@ useGame.subscribe((state, prev) => {
   }
   if (changed) scheduleBroadcast();
   // Leaving the game back to setup closes the room.
-  if (prev.screen === "game" && state.screen === "setup" && useLobby.getState().mode) resetLobby();
+  if (prev.screen === "game" && state.screen === "setup" && useLobby.getState().mode) resetLobby(null, true);
 });

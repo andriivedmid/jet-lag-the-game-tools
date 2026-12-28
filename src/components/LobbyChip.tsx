@@ -1,7 +1,7 @@
 import { Check, Copy, RefreshCw, Users } from "lucide-react";
 import { useState } from "react";
 import { useGame } from "../store";
-import { hostLobby, leaveLobby, useLobby } from "../lib/lobby";
+import { hostLobby, joinLobby, leaveLobby, useLobby } from "../lib/lobby";
 
 /** Play-mode lobby status: host sees the room code + copy link; guest sees connection state. */
 export default function LobbyChip() {
@@ -54,10 +54,20 @@ export default function LobbyChip() {
   }
 
   if (lobby.mode === "guest") {
+    if (lobby.status === "error" && lobby.code) {
+      return (
+        <div className="lobby-chip guest error">
+          <span>{lobby.error ?? "Lobby disconnected"}</span>
+          <button type="button" onClick={() => joinLobby(lobby.code!)}>
+            <RefreshCw size={12} /> Retry
+          </button>
+        </div>
+      );
+    }
     return (
-      <div className={`lobby-chip guest ${lobby.connected ? "connected" : lobby.status === "error" ? "error" : "waiting"}`}>
+      <div className={`lobby-chip guest ${lobby.connected ? "connected" : "waiting"}`}>
         <Users size={13} />
-        {lobby.connected ? `Lobby ${lobby.code} connected` : lobby.status === "error" ? lobby.error ?? "Lobby error" : `Joining ${lobby.code}…`}
+        {lobby.connected ? `Lobby ${lobby.code} connected` : `Joining ${lobby.code}…`}
       </div>
     );
   }

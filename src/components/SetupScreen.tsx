@@ -22,7 +22,7 @@ import { useGame } from "../store";
 import type { GameConfig, GameSize, LatLng, Mode, PlayMode, Role, TransitKind, TransitStation, Units } from "../types";
 import { PLACE_PRESETS, type PlacePreset } from "../data/presets";
 import { PLAY_MODE_NAMES } from "../data/playModes";
-import { joinLobby, useLobby } from "../lib/lobby";
+import { clearLobbySession, joinLobby, useLobby } from "../lib/lobby";
 import { TRANSIT_FILTERS, activeStationsForTypes, normalizeTransitTypes } from "../data/transit";
 import {
   SIZE_META,
@@ -638,6 +638,8 @@ export default function SetupScreen() {
       return;
     }
     const playMode = cfg.playMode ?? "sandbox";
+    // A newly started round gets a fresh lobby session (reloads/phone sleep resume the old one).
+    clearLobbySession();
     newGame(
       {
         ...cfg,

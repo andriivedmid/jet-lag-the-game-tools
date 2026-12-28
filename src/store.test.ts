@@ -978,6 +978,23 @@ describe("clock pauses while waiting for an answer", () => {
     expect(s.pendingPauseAt).toBeNull();
   });
 
+  it("Play mode freezes late answers at the deadline even if no timer tick ran (phones were off)", async () => {
+    start({ playMode: "play", playRole: "seeker" }, false);
+    ask(def("standard", "small", "radar", "1 mi"));
+    const now = Date.now();
+    // Clock started 20 s ago; the 10-minute window deadline was 5 s ago (simulate the
+    // interval never firing while both phones were asleep).
+    useGame.setState({ elapsedSec: 100, clockStartedAt: now - 20_000, clockRunning: true, pendingPauseAt: now - 5_000 });
+    await useGame.getState().answerPending();
+    const s = useGame.getState();
+    // Time counted up to the deadline only: 100 s + 15 s = 115 s; the 5 s since deadline don't count.
+    expect(s.elapsedSec).toBeGreaterThanOrEqual(114);
+    expect(s.elapsedSec).toBeLessThanOrEqual(116);
+    expect(s.clockRunning).toBe(true);
+    expect(s.pendingPauseAt).toBeNull();
+    expect(s.clockStartedAt).not.toBeNull();
+  });
+
   it("keeps a manual pause paused after the answer arrives", async () => {
     start({ playMode: "try" }, true);
     useGame.getState().pauseClock();
