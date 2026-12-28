@@ -8,6 +8,7 @@ import {
   expertAskedInCycle,
   getElapsedSec,
   handLimitOf,
+  inferGameStarted,
   useGame,
 } from "./store";
 import { buildPending } from "./lib/pending";
@@ -1017,6 +1018,64 @@ describe("play modes", () => {
     expect(s.discard).toContain("power-veto");
     expect(s.elapsedSec).toBe(100);
     expect(s.clockRunning).toBe(false); // manual pause still respected
+  });
+
+  it("Try/Play hiders stay in the hider view after keeping reward cards (only Sandbox hops back to seeker)", async () => {
+    // Try mode: hider confirms an auto-answer, gets a reward draw, picks cards -> still hider.
+    start({ playMode: "try", playRole: "hider" }, true);
+    await askAndAnswer(def("standard", "small", "radar", "1 mi"));
+    expect(useGame.getState().role).toBe("hider");
+    expect(useGame.getState().draws.length).toBeGreaterThan(0);
+    while (useGame.getState().draws.length > 0) {
+      const s = useGame.getState();
+      expect(s.keepDraw(s.draws[0].id, [])).toBe(true);
+      expect(useGame.getState().role).toBe("hider");
+    }
+
+    // Play mode: same — fixed roles, never switches to seeker.
+    useGame.getState().resetToSetup();
+    start({ playMode: "play", playRole: "hider" }, false);
+    await askAndAnswer(def("standard", "small", "radar", "1 mi"));
+    expect(useGame.getState().role).toBe("hider");
+    const draw = useGame.getState().draws[0];
+    expect(useGame.getState().keepDraw(draw.id, [0])).toBe(true);
+    expect(useGame.getState().role).toBe("hider");
+
+    // Sandbox with instant answers stays convenient: draw picker on hider view, then back to seeker.
+    useGame.getState().resetToSetup();
+    start({ playMode: "sandbox" }, true);
+    await askAndAnswer(def("standard", "small", "radar", "1 mi"));
+    expect(useGame.getState().role).toBe("hider"); // Sandbox auto-answer shows the hider draw picker
+    while (useGame.getState().draws.length > 0) {
+      const s = useGame.getState();
+      expect(s.keepDraw(s.draws[0].id, [])).toBe(true);
+    }
+    expect(useGame.getState().role).toBe("seeker");
+  });
+
+  it("infers gameStarted for mid-round saves from before gameStarted was persisted", () => {
+    const preStart = {
+      screen: "game",
+      phase: "seeking",
+      clockRunning: false,
+      clockStartedAt: null,
+      elapsedSec: 0,
+      history: [],
+      draws: [],
+      discard: [],
+      pendingQuestion: null,
+    };
+    expect(inferGameStarted(preStart)).toBe(false);
+    expect(inferGameStarted({ ...preStart, elapsedSec: 2290 })).toBe(true);
+    expect(inferGameStarted({ ...preStart, clockRunning: true, clockStartedAt: Date.now() })).toBe(true);
+    expect(inferGameStarted({ ...preStart, history: [{ status: "answered" }] })).toBe(true);
+    expect(inferGameStarted({ ...preStart, draws: [{ id: "d" }] })).toBe(true);
+    expect(inferGameStarted({ ...preStart, pendingQuestion: { id: "q" } })).toBe(true);
+    expect(inferGameStarted({ ...preStart, phase: "endgame" })).toBe(true);
+    expect(inferGameStarted({ ...preStart, screen: "setup", elapsedSec: 100 })).toBe(false);
+    // An explicit boolean always wins (including a legitimately unstarted game).
+    expect(inferGameStarted({ ...preStart, elapsedSec: 2290, gameStarted: false })).toBe(false);
+    expect(inferGameStarted({ ...preStart, gameStarted: true })).toBe(true);
   });
 
   it("Try mode adds real travel minutes to the clock; Sandbox ignores travel time", () => {

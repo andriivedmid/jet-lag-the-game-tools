@@ -238,6 +238,30 @@ function initialPersisted(): PersistedState {
   };
 }
 
+/**
+ * Best-effort reconstruction of `gameStarted` for saved rounds from before that field was
+ * persisted (or missing it). A saved game with any progress, history, pending question,
+ * reward draw or stopped clock was already started by the hider.
+ */
+export function inferGameStarted(s: Record<string, unknown>): boolean {
+  if (typeof s.gameStarted === "boolean") return s.gameStarted;
+  if (s.screen !== "game") return false;
+  const elapsed = typeof s.elapsedSec === "number" ? s.elapsedSec : 0;
+  const history = Array.isArray(s.history) ? s.history.length : 0;
+  const draws = Array.isArray(s.draws) ? s.draws.length : 0;
+  const discard = Array.isArray(s.discard) ? s.discard.length : 0;
+  return (
+    s.phase !== "seeking" ||
+    s.clockRunning === true ||
+    s.clockStartedAt != null ||
+    elapsed > 0 ||
+    history > 0 ||
+    s.pendingQuestion != null ||
+    draws > 0 ||
+    discard > 0
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Derived helpers (pure, exported for UI & tests)
 // ---------------------------------------------------------------------------
@@ -1164,7 +1188,9 @@ export const useGame = create<GameStore>()(
           hand: [...s.hand, ...kept.map((defId) => ({ uid: uid("c"), defId }))],
           draws,
           discard: [...s.discard, ...rest],
-          ...(draws.length === 0 && s.autoAnswer ? { role: "seeker" as Role } : {}),
+          // Only Sandbox auto-answers hop back to the seeker view after a draw. Play and Try
+          // have fixed device roles: the hider must stay in the hider panel after picking cards.
+          ...(draws.length === 0 && s.autoAnswer && (s.config?.playMode ?? "sandbox") === "sandbox" ? { role: "seeker" as Role } : {}),
         });
         return true;
       },
@@ -1668,13 +1694,16 @@ export const useGame = create<GameStore>()(
     }),
     {
       name: "hsc-board-chop-v2",
-      version: 4,
+      version: 5,
       // Drop the old 128×128 raster impossible-area mask from saved boards; impossible area
       // is now stored only as exact vector operations (`areaOps`). Also seed the manual /
-      // answer rule-out lists for boards saved before those fields existed.
+      // answer rule-out lists for boards saved before those fields existed, and infer
+      // `gameStarted` for mid-round saves made before that field was persisted.
       migrate: (persisted) => {
         const state = persisted as { board?: Record<string, unknown> } & Record<string, unknown>;
-        if (!state || typeof state !== "object" || !state.board || typeof state.board !== "object") return persisted;
+        if (!state || typeof state !== "object") return persisted;
+        const gameStarted = inferGameStarted(state);
+        if (!state.board || typeof state.board !== "object") return { ...state, gameStarted };
         const { areaMask: _legacyAreaMask, ...board } = state.board;
         let autoRuledOut = board.autoRuledOut;
         if (!Array.isArray(autoRuledOut)) {
@@ -1692,6 +1721,7 @@ export const useGame = create<GameStore>()(
         }
         return {
           ...state,
+          gameStarted,
           board: {
             ...board,
             areaOps: Array.isArray(board.areaOps) ? board.areaOps : [],
@@ -1705,6 +1735,7 @@ export const useGame = create<GameStore>()(
         screen: s.screen,
         config: s.config,
         phase: s.phase,
+        gameStarted: s.gameStarted,
         endgame: s.endgame,
         role: s.role,
         autoAnswer: s.autoAnswer,
