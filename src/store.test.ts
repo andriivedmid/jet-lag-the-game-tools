@@ -871,6 +871,36 @@ describe("play modes", () => {
     expect(useGame.getState().autoAnswer).toBe(true);
   });
 
+  it("Try mode lets the hider veto or reroll a pending question for free, without needing or spending the card", async () => {
+    start({ playMode: "try", playRole: "hider" }, true);
+    expect(useGame.getState().role).toBe("hider");
+    expect(useGame.getState().hand).toHaveLength(0); // no Veto / Randomize cards in hand
+
+    const first = ask(def("standard", "small", "radar", "1 mi"));
+    expect(useGame.getState().pendingQuestion?.id).toBe(first.id);
+    expect(useGame.getState().vetoPending()).toBe(true);
+    let s = useGame.getState();
+    expect(s.pendingQuestion).toBeNull();
+    expect(s.history.at(-1)?.status).toBe("vetoed");
+    expect(s.hand).toHaveLength(0);
+
+    const second = ask(def("standard", "small", "radar", "3 mi"));
+    expect(useGame.getState().randomizePending()).toBe(true);
+    s = useGame.getState();
+    expect(s.pendingQuestion).not.toBeNull();
+    expect(s.pendingQuestion!.id).not.toBe(second.id);
+    expect(s.history.at(-1)?.status).toBe("randomized");
+    expect(s.hand).toHaveLength(0);
+  });
+
+  it("Try mode also keeps an actual Veto card in hand when using the free Try veto", async () => {
+    start({ mode: "expert", playMode: "try", playRole: "hider" }, true);
+    expect(useGame.getState().hand.map((c) => c.defId)).toEqual(["power-veto"]);
+    ask(def("expert", "small", "radar", 0));
+    expect(useGame.getState().vetoPending()).toBe(true);
+    expect(useGame.getState().hand.map((c) => c.defId)).toEqual(["power-veto"]);
+  });
+
   it("Try mode adds real travel minutes to the clock; Sandbox ignores travel time", () => {
     start({ playMode: "try" }, false);
     useGame.getState().pauseClock();

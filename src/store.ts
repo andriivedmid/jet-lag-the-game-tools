@@ -868,12 +868,14 @@ export const useGame = create<GameStore>()(
         const s = get();
         const pq = s.pendingQuestion;
         if (!pq || resolving) return false;
+        const freeTry = (s.config?.playMode ?? "sandbox") === "try";
         const card = s.hand.find((c) => getCard(c.defId).power === "veto");
-        if (!card) {
+        if (!card && !freeTry) {
           get().pushToast("error", "No Veto in hand");
           return false;
         }
-        const hand = s.hand.filter((c) => c.uid !== card.uid);
+        const keepCard = freeTry; // Try mode lets the hider veto freely without spending a card
+        const hand = card && !keepCard ? s.hand.filter((c) => c.uid !== card.uid) : s.hand;
         const record: QuestionRecord = {
           id: uid("rec"),
           category: pq.category,
@@ -885,7 +887,10 @@ export const useGame = create<GameStore>()(
           status: "vetoed",
           answer: "vetoed",
           answerLabel: "Vetoed",
-          detail: "The hider played a Veto. No answer, no cards, no chopping." + (s.config?.mode === "expert" ? " In Expert Mode a vetoed question doesn't count toward the category cycle." : " The question still counts as asked."),
+          detail:
+            (keepCard ? "Try mode free Veto: no card needed." : "The hider played a Veto.") +
+            " No answer, no cards, no chopping." +
+            (s.config?.mode === "expert" ? " In Expert Mode a vetoed question doesn't count toward the category cycle." : " The question still counts as asked."),
           eliminated: 0,
           remainingBefore: s.board?.remaining,
           remainingAfter: s.board?.remaining,
@@ -894,14 +899,18 @@ export const useGame = create<GameStore>()(
         };
         set({
           hand,
-          discard: [...s.discard, card.defId],
+          discard: card && !keepCard ? [...s.discard, card.defId] : s.discard,
           pendingQuestion: null,
           lastQuestionAt: { ...pq.at },
           history: [...s.history, record],
           busy: null,
           mapPreview: null,
         });
-        get().pushToast("info", "Question vetoed", "No answer, no cards — the hider burned a Veto.");
+        get().pushToast(
+          "info",
+          "Question vetoed",
+          keepCard ? "No answer, no cards — free Veto in Try mode (your Veto card was not spent)." : "No answer, no cards — the hider burned a Veto.",
+        );
         return true;
       },
 
@@ -910,8 +919,9 @@ export const useGame = create<GameStore>()(
         const pq = s.pendingQuestion;
         const cfg = s.config;
         if (!pq || !cfg || resolving) return false;
+        const freeTry = (cfg.playMode ?? "sandbox") === "try";
         const card = s.hand.find((c) => getCard(c.defId).power === "randomize");
-        if (!card) {
+        if (!card && !freeTry) {
           get().pushToast("error", "No Randomize in hand");
           return false;
         }
@@ -957,7 +967,7 @@ export const useGame = create<GameStore>()(
           status: "randomized",
           answer: "randomized",
           answerLabel: "Randomized",
-          detail: `The hider played Randomize. New question: ${replacement.prompt}`,
+          detail: `${freeTry ? "Try mode free reroll (no card needed; card not spent)." : "The hider played Randomize."} New question: ${replacement.prompt}`,
           eliminated: 0,
           remainingBefore: s.board?.remaining,
           remainingAfter: s.board?.remaining,
@@ -965,14 +975,15 @@ export const useGame = create<GameStore>()(
           atSec: Math.floor(getElapsedSec(s)),
         };
         set({
-          hand: s.hand.filter((c) => c.uid !== card.uid),
-          discard: [...s.discard, card.defId],
+          // Try mode rerolls are free and do not consume a Randomize card.
+          hand: card && !freeTry ? s.hand.filter((c) => c.uid !== card.uid) : s.hand,
+          discard: card && !freeTry ? [...s.discard, card.defId] : s.discard,
           pendingQuestion: replacement,
           history: [...s.history, record],
           busy: null,
           mapPreview: null,
         });
-        get().pushToast("info", "Randomized!", replacement.prompt);
+        get().pushToast("info", "Randomized!", freeTry ? `Try mode free reroll — ${replacement.prompt}` : replacement.prompt);
         return true;
       },
 

@@ -103,7 +103,6 @@ export default function HiderPanel() {
   const claimCurseBonus = useGame((s) => s.claimCurseBonus);
   const endRound = useGame((s) => s.endRound);
   const pushToast = useGame((s) => s.pushToast);
-  const autoAnswer = useGame((s) => s.autoAnswer);
 
   useTick(1000);
   const nowSec = getElapsedSec(useGame.getState());
@@ -447,13 +446,10 @@ function HiderPendingCard({ pending }: { pending: PendingQuestion }) {
   const answerPending = useGame((s) => s.answerPending);
   const vetoPending = useGame((s) => s.vetoPending);
   const randomizePending = useGame((s) => s.randomizePending);
-  const autoAnswer = useGame((s) => s.autoAnswer);
   const playMode = config.playMode ?? "sandbox";
+  const freeTryVeto = playMode === "try";
 
   const manual = pendingUsesManualInput(pending);
-  // In Try mode auto-solvable questions are answered on the seeker's device; the hider
-  // device only handles the resulting card draw and manual field checks.
-  const autoElsewhere = playMode === "try" && autoAnswer && !manual;
   const options = manual ? manualAnswerOptions(pending) : [];
   const [preview, setPreview] = useState<{ loading: boolean; error: string | null; data: AnswerComputation | null }>({
     loading: !manual,
@@ -463,7 +459,7 @@ function HiderPendingCard({ pending }: { pending: PendingQuestion }) {
   const [retryTick, setRetryTick] = useState(0);
 
   useEffect(() => {
-    if (manual || autoElsewhere) {
+    if (manual) {
       setPreview({ loading: false, error: null, data: null });
       return;
     }
@@ -487,7 +483,7 @@ function HiderPendingCard({ pending }: { pending: PendingQuestion }) {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pending.id, hider.lat, hider.lng, config.units, config.mode, config.size, board.bounds, board.stations, retryTick, manual, autoElsewhere]);
+  }, [pending.id, hider.lat, hider.lng, config.units, config.mode, config.size, board.bounds, board.stations, retryTick, manual]);
 
   const vetoCount = hand.filter((c) => getCard(c.defId).power === "veto").length;
   const randomizeCount = hand.filter((c) => getCard(c.defId).power === "randomize").length;
@@ -518,16 +514,7 @@ function HiderPendingCard({ pending }: { pending: PendingQuestion }) {
         </div>
       </div>
 
-      {autoElsewhere ? (
-        <div className="pending-waiting">
-          <div className="typing-dots">
-            <span />
-            <span />
-            <span />
-          </div>
-          <p>Try mode is answering this question automatically on the seeker&apos;s device…</p>
-        </div>
-      ) : manual ? (
+      {manual ? (
         <div className="manual-answer">
           <div className="answer-reveal neutral">
             <span className="answer-kicker">{pending.kind === "photo" ? "YOUR PHOTO ANSWER" : "FIELD CHECK"}</span>
@@ -598,22 +585,39 @@ function HiderPendingCard({ pending }: { pending: PendingQuestion }) {
             {busy ??
               (playMode === "play"
                 ? "Confirm I answered the seekers — chop board & draw cards"
-                : "Confirm answer — chop the board & draw cards")}
+                : playMode === "try"
+                  ? `Confirm auto-answer & draw cards (+${config.size === "large" ? 20 : 10} min)`
+                  : "Confirm answer — chop the board & draw cards")}
           </button>
         </>
       )}
 
       <div className="pending-tools">
-        <button type="button" className="mini-btn" disabled={vetoCount === 0 || isBusy} onClick={() => vetoPending()} title={vetoCount === 0 ? "No Veto in hand" : "Refuse the question"}>
-          🚫 Veto {vetoCount > 0 ? `(${vetoCount})` : ""}
+        <button
+          type="button"
+          className="mini-btn"
+          disabled={(!freeTryVeto && vetoCount === 0) || isBusy}
+          onClick={() => vetoPending()}
+          title={freeTryVeto ? "Try mode: free Veto — no card needed" : vetoCount === 0 ? "No Veto in hand" : "Refuse the question"}
+        >
+          🚫 Veto {freeTryVeto ? "· free" : vetoCount > 0 ? `(${vetoCount})` : ""}
         </button>
-        <button type="button" className="mini-btn" disabled={randomizeCount === 0 || isBusy} onClick={() => randomizePending()} title={randomizeCount === 0 ? "No Randomize in hand" : "Replace with a random unasked question"}>
-          🔀 Randomize {randomizeCount > 0 ? `(${randomizeCount})` : ""}
+        <button
+          type="button"
+          className="mini-btn"
+          disabled={(!freeTryVeto && randomizeCount === 0) || isBusy}
+          onClick={() => randomizePending()}
+          title={freeTryVeto ? "Try mode: free reroll — no card needed" : randomizeCount === 0 ? "No Randomize in hand" : "Replace with a random unasked question"}
+        >
+          🔀 Randomize {freeTryVeto ? "· free" : randomizeCount > 0 ? `(${randomizeCount})` : ""}
         </button>
       </div>
       <p className="pending-tip">
-        Veto and Randomize are played instead of answering. A vetoed question earns no cards; a randomized one is replaced by a new random question from{" "}
-        {CATEGORY_META[pending.category].label}.
+        {freeTryVeto
+          ? "Try mode: Veto and reroll are always available and free — no card is needed or spent. The auto-answer applies only after you confirm it."
+          : "Veto and Randomize are played instead of answering. A vetoed question earns no cards; a randomized one is replaced by a new random question from "}
+        {!freeTryVeto && CATEGORY_META[pending.category].label}
+        {!freeTryVeto && "."}
       </p>
     </div>
   );
