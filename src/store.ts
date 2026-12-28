@@ -57,7 +57,7 @@ import {
 } from "./data/questions";
 import { computeAnswer, rewardFor } from "./lib/solver";
 import { pendingFromReplacement } from "./lib/pending";
-import { ANSWER_WINDOW_MIN, TRY_ANSWER_PENALTY_MIN } from "./data/playModes";
+import { ANSWER_WINDOW_MIN, TRY_ANSWER_PENALTY_MIN, VETO_RANDOMIZE_PENALTY_MIN } from "./data/playModes";
 
 export interface BoardState {
   /** Square bounding box around the circular board (used by overlays and map fit). */
@@ -968,14 +968,16 @@ export const useGame = create<GameStore>()(
         const s = get();
         const pq = s.pendingQuestion;
         if (!pq || resolving) return false;
-        const freeTry = (s.config?.playMode ?? "sandbox") === "try";
+        // Veto always requires and spends a Veto card in hand.
         const card = s.hand.find((c) => getCard(c.defId).power === "veto");
-        if (!card && !freeTry) {
-          get().pushToast("error", "No Veto in hand");
+        if (!card) {
+          get().pushToast("error", "No Veto in hand", "Veto can only be played if you hold a Veto card.");
           return false;
         }
-        const keepCard = freeTry; // Try mode lets the hider veto freely without spending a card
-        const hand = card && !keepCard ? s.hand.filter((c) => c.uid !== card.uid) : s.hand;
+        const playMode = s.config?.playMode ?? "sandbox";
+        const penaltyMin = playMode === "play" || playMode === "try" ? VETO_RANDOMIZE_PENALTY_MIN : 0;
+        const penaltySec = penaltyMin * 60;
+        const now = Date.now();
         const record: QuestionRecord = {
           id: uid("rec"),
           category: pq.category,
@@ -988,8 +990,7 @@ export const useGame = create<GameStore>()(
           answer: "vetoed",
           answerLabel: "Vetoed",
           detail:
-            (keepCard ? "Try mode free Veto: no card needed." : "The hider played a Veto.") +
-            " No answer, no cards, no chopping." +
+            `The hider played a Veto.${penaltyMin > 0 ? ` +${penaltyMin} min added to the clock.` : ""} No answer, no cards, no chopping.` +
             (s.config?.mode === "expert" ? " In Expert Mode a vetoed question doesn't count toward the category cycle." : " The question still counts as asked."),
           eliminated: 0,
           remainingBefore: s.board?.remaining,
@@ -997,16 +998,19 @@ export const useGame = create<GameStore>()(
           reward: null,
           atSec: Math.floor(getElapsedSec(s)),
         };
-        const playMode = s.config?.playMode ?? "sandbox";
+        // Play: if the answer window just ran out, resume from there (counting only up to
+        // the deadline, not any idle gap). Try: resume from the pending-answer pause.
         const deadlinePassed =
-          playMode === "play" && s.pendingPauseAt !== null && s.clockRunning && s.clockStartedAt !== null && Date.now() >= s.pendingPauseAt;
+          playMode === "play" && s.pendingPauseAt !== null && s.clockRunning && s.clockStartedAt !== null && now >= s.pendingPauseAt;
         const frozenAtDeadline = deadlinePassed
           ? Math.floor(s.elapsedSec + Math.max(0, (s.pendingPauseAt! - s.clockStartedAt!) / 1000))
           : s.elapsedSec;
         const resumeFromQuestion = (s.pausedForQuestion || deadlinePassed) && (s.phase === "seeking" || s.phase === "endgame");
+        const baseElapsed = resumeFromQuestion ? frozenAtDeadline : s.elapsedSec;
+        const nextElapsed = baseElapsed + penaltySec;
         set({
-          hand,
-          discard: card && !keepCard ? [...s.discard, card.defId] : s.discard,
+          hand: s.hand.filter((c) => c.uid !== card.uid),
+          discard: [...s.discard, card.defId],
           pendingQuestion: null,
           pausedForQuestion: false,
           pendingPauseAt: null,
@@ -1014,12 +1018,18 @@ export const useGame = create<GameStore>()(
           history: [...s.history, record],
           busy: null,
           mapPreview: null,
-          ...(resumeFromQuestion ? { elapsedSec: frozenAtDeadline, clockRunning: true, clockStartedAt: Date.now() } : {}),
+          ...(resumeFromQuestion
+            ? { elapsedSec: nextElapsed, clockRunning: true, clockStartedAt: now }
+            : penaltySec > 0
+              ? { elapsedSec: nextElapsed }
+              : {}),
         });
         get().pushToast(
           "info",
           "Question vetoed",
-          keepCard ? "No answer, no cards — free Veto in Try mode (your Veto card was not spent)." : "No answer, no cards — the hider burned a Veto.",
+          penaltyMin > 0
+            ? `Veto card spent — no answer, no cards. +${penaltyMin} min added to the clock.`
+            : "No answer, no cards — the hider burned a Veto.",
         );
         return true;
       },
@@ -1029,10 +1039,10 @@ export const useGame = create<GameStore>()(
         const pq = s.pendingQuestion;
         const cfg = s.config;
         if (!pq || !cfg || resolving) return false;
-        const freeTry = (cfg.playMode ?? "sandbox") === "try";
+        // Randomize always requires and spends a Randomize card in hand.
         const card = s.hand.find((c) => getCard(c.defId).power === "randomize");
-        if (!card && !freeTry) {
-          get().pushToast("error", "No Randomize in hand");
+        if (!card) {
+          get().pushToast("error", "No Randomize in hand", "Randomize can only be played if you hold a Randomize card.");
           return false;
         }
         const catDefs = getDefsFor(cfg.mode, cfg.size, pq.category).filter((d) => d.id !== pq.defId && !d.custom);
@@ -1066,6 +1076,11 @@ export const useGame = create<GameStore>()(
           history: s.history,
           expertAsked: s.expertAsked,
         });
+        const playMode = cfg.playMode ?? "sandbox";
+        const isPlay = playMode === "play";
+        const penaltyMin = isPlay || playMode === "try" ? VETO_RANDOMIZE_PENALTY_MIN : 0;
+        const penaltySec = penaltyMin * 60;
+        const now = Date.now();
         const record: QuestionRecord = {
           id: uid("rec"),
           category: pq.category,
@@ -1077,36 +1092,42 @@ export const useGame = create<GameStore>()(
           status: "randomized",
           answer: "randomized",
           answerLabel: "Randomized",
-          detail: `${freeTry ? "Try mode free reroll (no card needed; card not spent)." : "The hider played Randomize."} New question: ${replacement.prompt}`,
+          detail: `The hider played Randomize.${penaltyMin > 0 ? ` +${penaltyMin} min added to the clock.` : ""} New question: ${replacement.prompt}`,
           eliminated: 0,
           remainingBefore: s.board?.remaining,
           remainingAfter: s.board?.remaining,
           reward: null,
           atSec: Math.floor(getElapsedSec(s)),
         };
-        const isPlay = (cfg.playMode ?? "sandbox") === "play";
+        // Play: if the answer window had run out, resume the clock (counting only to the
+        // deadline) and start a fresh 10/10/20 window for the replacement question.
         const deadlinePassed =
-          isPlay && s.pendingPauseAt !== null && s.clockRunning && s.clockStartedAt !== null && Date.now() >= s.pendingPauseAt;
+          isPlay && s.pendingPauseAt !== null && s.clockRunning && s.clockStartedAt !== null && now >= s.pendingPauseAt;
         const frozenAtDeadline = deadlinePassed
           ? Math.floor(s.elapsedSec + Math.max(0, (s.pendingPauseAt! - s.clockStartedAt!) / 1000))
           : s.elapsedSec;
         const resumeFromDeadline = isPlay && (s.pausedForQuestion || deadlinePassed);
+        const baseElapsed = resumeFromDeadline ? frozenAtDeadline : s.elapsedSec;
+        const nextElapsed = baseElapsed + penaltySec;
         const nowClockRunning = resumeFromDeadline ? true : s.clockRunning;
-        const pendingPauseAt = isPlay && nowClockRunning ? Date.now() + ANSWER_WINDOW_MIN[cfg.size] * 60_000 : null;
+        const pendingPauseAt = isPlay && nowClockRunning ? now + ANSWER_WINDOW_MIN[cfg.size] * 60_000 : null;
         set({
-          // Try mode rerolls are free and do not consume a Randomize card.
-          hand: card && !freeTry ? s.hand.filter((c) => c.uid !== card.uid) : s.hand,
-          discard: card && !freeTry ? [...s.discard, card.defId] : s.discard,
+          hand: s.hand.filter((c) => c.uid !== card.uid),
+          discard: [...s.discard, card.defId],
           pendingQuestion: replacement,
           pendingPauseAt,
           // Try stays paused for the replacement; Play gets a fresh 10/10/20 answer window.
           pausedForQuestion: isPlay ? false : s.pausedForQuestion,
-          ...(resumeFromDeadline ? { elapsedSec: frozenAtDeadline, clockRunning: true, clockStartedAt: Date.now() } : {}),
+          ...(resumeFromDeadline
+            ? { elapsedSec: nextElapsed, clockRunning: true, clockStartedAt: now }
+            : penaltySec > 0
+              ? { elapsedSec: nextElapsed }
+              : {}),
           history: [...s.history, record],
           busy: null,
           mapPreview: null,
         });
-        get().pushToast("info", "Randomized!", freeTry ? `Try mode free reroll — ${replacement.prompt}` : replacement.prompt);
+        get().pushToast("info", "Randomized!", penaltyMin > 0 ? `+${penaltyMin} min added to the clock · ${replacement.prompt}` : replacement.prompt);
         return true;
       },
 

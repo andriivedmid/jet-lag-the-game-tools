@@ -877,34 +877,146 @@ describe("play modes", () => {
     expect(useGame.getState().autoAnswer).toBe(true);
   });
 
-  it("Try mode lets the hider veto or reroll a pending question for free, without needing or spending the card", async () => {
+  it("Try mode requires a Veto/Randomize card to use them, but confirming always works without one", async () => {
     start({ playMode: "try", playRole: "hider" }, true);
     expect(useGame.getState().role).toBe("hider");
     expect(useGame.getState().hand).toHaveLength(0); // no Veto / Randomize cards in hand
 
     const first = ask(def("standard", "small", "radar", "1 mi"));
     expect(useGame.getState().pendingQuestion?.id).toBe(first.id);
-    expect(useGame.getState().vetoPending()).toBe(true);
+    expect(useGame.getState().vetoPending()).toBe(false);
+    expect(useGame.getState().randomizePending()).toBe(false);
     let s = useGame.getState();
-    expect(s.pendingQuestion).toBeNull();
-    expect(s.history.at(-1)?.status).toBe("vetoed");
+    expect(s.pendingQuestion?.id).toBe(first.id); // both refused, question still pending
+    expect(s.history.some((h) => h.status === "vetoed" || h.status === "randomized")).toBe(false);
     expect(s.hand).toHaveLength(0);
 
-    const second = ask(def("standard", "small", "radar", "3 mi"));
-    expect(useGame.getState().randomizePending()).toBe(true);
+    // The confirmation itself is always available with no cards in hand.
+    expect(await useGame.getState().answerPending()).toBe(true);
     s = useGame.getState();
-    expect(s.pendingQuestion).not.toBeNull();
-    expect(s.pendingQuestion!.id).not.toBe(second.id);
-    expect(s.history.at(-1)?.status).toBe("randomized");
-    expect(s.hand).toHaveLength(0);
+    expect(s.pendingQuestion).toBeNull();
+    expect(s.history.at(-1)?.status).toBe("answered");
+    expect(s.elapsedSec).toBeGreaterThanOrEqual(10 * 60); // Try confirm penalty
   });
 
-  it("Try mode also keeps an actual Veto card in hand when using the free Try veto", async () => {
+  it("Try mode veto spends the Veto card, adds 10 min and resumes the paused clock", () => {
     start({ mode: "expert", playMode: "try", playRole: "hider" }, true);
     expect(useGame.getState().hand.map((c) => c.defId)).toEqual(["power-veto"]);
     ask(def("expert", "small", "radar", 0));
+    useGame.setState({ elapsedSec: 100 });
     expect(useGame.getState().vetoPending()).toBe(true);
-    expect(useGame.getState().hand.map((c) => c.defId)).toEqual(["power-veto"]);
+    const s = useGame.getState();
+    expect(s.pendingQuestion).toBeNull();
+    expect(s.history.at(-1)?.status).toBe("vetoed");
+    expect(s.history.at(-1)?.detail).toContain("+10 min");
+    expect(s.hand).toHaveLength(0);
+    expect(s.discard).toContain("power-veto");
+    expect(s.elapsedSec).toBe(100 + 10 * 60);
+    expect(s.pausedForQuestion).toBe(false);
+    expect(s.clockRunning).toBe(true);
+    expect(s.clockStartedAt).not.toBeNull();
+  });
+
+  it("Try mode randomize spends the card, adds 10 min, and keeps the replacement pending (clock stays paused)", () => {
+    start({ playMode: "try", playRole: "hider" }, true);
+    useGame.setState({ hand: [{ uid: "rnd", defId: "power-randomize" }, { uid: "v", defId: "power-veto" }] });
+    const first = ask(def("standard", "small", "radar", "1 mi"));
+    useGame.setState({ elapsedSec: 50 });
+    expect(useGame.getState().randomizePending()).toBe(true);
+    const s = useGame.getState();
+    expect(s.pendingQuestion).not.toBeNull();
+    expect(s.pendingQuestion!.id).not.toBe(first.id);
+    expect(s.history.at(-1)?.status).toBe("randomized");
+    expect(s.history.at(-1)?.detail).toContain("+10 min");
+    // Only the Randomize card was spent; the Veto stays in hand.
+    expect(s.hand.map((c) => c.defId)).toEqual(["power-veto"]);
+    expect(s.discard).toContain("power-randomize");
+    expect(s.elapsedSec).toBe(50 + 10 * 60);
+    expect(s.clockRunning).toBe(false); // Try stays paused while the replacement waits for the hider
+    expect(s.pausedForQuestion).toBe(true);
+    expect(s.pendingPauseAt).toBeNull();
+  });
+
+  it("Play mode: after the answer window expires, Veto or Randomize resumes the clock, adds 10 min, and Randomize restarts the countdown", () => {
+    // Veto after expiry
+    start({ playMode: "play", playRole: "seeker" }, false);
+    useGame.setState({ hand: [{ uid: "v", defId: "power-veto" }] });
+    ask(def("standard", "small", "radar", "1 mi"));
+    const now1 = Date.now();
+    useGame.setState({ elapsedSec: 30, clockStartedAt: now1 - 601_000, pendingPauseAt: now1 - 1000, clockRunning: true });
+    expect(useGame.getState().checkAnswerWindow()).toBe(true);
+    expect(useGame.getState().clockRunning).toBe(false);
+    expect(useGame.getState().pausedForQuestion).toBe(true);
+    expect(useGame.getState().elapsedSec).toBeGreaterThanOrEqual(630);
+    expect(useGame.getState().vetoPending()).toBe(true);
+    let s = useGame.getState();
+    expect(s.pendingQuestion).toBeNull();
+    expect(s.hand).toHaveLength(0);
+    expect(s.discard).toContain("power-veto");
+    expect(s.clockRunning).toBe(true);
+    expect(s.pausedForQuestion).toBe(false);
+    expect(s.pendingPauseAt).toBeNull();
+    expect(s.elapsedSec).toBeGreaterThanOrEqual(630 + 10 * 60);
+    expect(s.elapsedSec).toBeLessThanOrEqual(630 + 10 * 60 + 2);
+
+    // Randomize after expiry
+    useGame.getState().resetToSetup();
+    start({ playMode: "play", playRole: "seeker" }, false);
+    useGame.setState({ hand: [{ uid: "r", defId: "power-randomize" }] });
+    const first = ask(def("standard", "small", "radar", "1 mi"));
+    const now2 = Date.now();
+    useGame.setState({ elapsedSec: 30, clockStartedAt: now2 - 601_000, pendingPauseAt: now2 - 1000, clockRunning: true });
+    expect(useGame.getState().checkAnswerWindow()).toBe(true);
+    expect(useGame.getState().clockRunning).toBe(false);
+    const beforeRandomize = Date.now();
+    expect(useGame.getState().randomizePending()).toBe(true);
+    s = useGame.getState();
+    expect(s.pendingQuestion).not.toBeNull();
+    expect(s.pendingQuestion!.id).not.toBe(first.id);
+    expect(s.history.at(-1)?.status).toBe("randomized");
+    expect(s.history.at(-1)?.detail).toContain("+10 min");
+    expect(s.hand).toHaveLength(0);
+    expect(s.discard).toContain("power-randomize");
+    expect(s.clockRunning).toBe(true);
+    expect(s.pausedForQuestion).toBe(false);
+    expect(s.elapsedSec).toBeGreaterThanOrEqual(630 + 10 * 60);
+    expect(s.elapsedSec).toBeLessThanOrEqual(630 + 10 * 60 + 50);
+    // Fresh 10-minute answer window (Small board) begins again for the replacement.
+    expect(s.pendingPauseAt).not.toBeNull();
+    expect(s.pendingPauseAt! - beforeRandomize).toBeGreaterThanOrEqual(10 * 60_000 - 100);
+    expect(s.pendingPauseAt! - beforeRandomize).toBeLessThanOrEqual(10 * 60_000 + 500);
+  });
+
+  it("Play mode: Randomize while the answer window is still running adds 10 min and restarts the countdown", () => {
+    start({ playMode: "play", playRole: "seeker" }, false);
+    useGame.setState({ hand: [{ uid: "r", defId: "power-randomize" }] });
+    const first = ask(def("standard", "small", "radar", "1 mi"));
+    const oldDeadline = useGame.getState().pendingPauseAt!;
+    useGame.setState({ pendingPauseAt: oldDeadline - 8 * 60_000 }); // nearly expired
+    expect(useGame.getState().clockRunning).toBe(true);
+    const before = Date.now();
+    expect(useGame.getState().randomizePending()).toBe(true);
+    const s = useGame.getState();
+    expect(s.pendingQuestion).not.toBeNull();
+    expect(s.pendingQuestion!.id).not.toBe(first.id);
+    expect(s.clockRunning).toBe(true); // still running, never paused
+    expect(s.elapsedSec).toBe(10 * 60);
+    // New full 10-minute window from now, not the old near-expired deadline.
+    expect(s.pendingPauseAt! - before).toBeGreaterThanOrEqual(10 * 60_000 - 100);
+    expect(s.pendingPauseAt! - before).toBeLessThanOrEqual(10 * 60_000 + 500);
+  });
+
+  it("Sandbox veto still needs and spends the Veto card but adds no time penalty", () => {
+    start({ playMode: "sandbox" }, false);
+    useGame.setState({ hand: [{ uid: "v", defId: "power-veto" }], elapsedSec: 100 });
+    useGame.getState().pauseClock();
+    ask(def("standard", "small", "radar", "1 mi"));
+    expect(useGame.getState().vetoPending()).toBe(true);
+    const s = useGame.getState();
+    expect(s.hand).toHaveLength(0);
+    expect(s.discard).toContain("power-veto");
+    expect(s.elapsedSec).toBe(100);
+    expect(s.clockRunning).toBe(false); // manual pause still respected
   });
 
   it("Try mode adds real travel minutes to the clock; Sandbox ignores travel time", () => {
@@ -1103,8 +1215,9 @@ describe("clock pauses while waiting for an answer", () => {
     expect(s.pausedForQuestion).toBe(false);
   });
 
-  it("resumes after a Veto as well", () => {
+  it("resumes after a Veto as well (spending the Veto card and adding 10 min)", () => {
     start({ playMode: "try", playRole: "hider" }, true);
+    useGame.setState({ hand: [{ uid: "v", defId: "power-veto" }] });
     ask(def("standard", "small", "radar", 0));
     expect(useGame.getState().clockRunning).toBe(false);
     expect(useGame.getState().pausedForQuestion).toBe(true);
@@ -1113,6 +1226,9 @@ describe("clock pauses while waiting for an answer", () => {
     expect(s.pendingQuestion).toBeNull();
     expect(s.pausedForQuestion).toBe(false);
     expect(s.clockRunning).toBe(true);
+    expect(s.hand).toHaveLength(0);
+    expect(s.elapsedSec).toBeGreaterThanOrEqual(10 * 60);
+    expect(s.elapsedSec).toBeLessThanOrEqual(10 * 60 + 2);
   });
 });
 

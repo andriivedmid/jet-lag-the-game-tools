@@ -404,8 +404,8 @@ export default function QuestionComposer({ def }: { def: QuestionDef }) {
     if (pq.kind === "admin-match" && adminPreview) setMapPreview(adminPreview);
     if (fresh.autoAnswer) {
       if (isAutoComputableKind(pq.kind, !!pq.params.poiKey)) {
-        // Try mode shows the auto-answer to the hider first so they can confirm, Veto or
-        // reroll (free) before it is applied; Sandbox auto-applies immediately.
+        // Try mode shows the auto-answer to the hider first so they can confirm, or play
+        // Veto / Randomize from hand, before it is applied; Sandbox auto-applies immediately.
         if (playMode !== "try") await answerPending();
       } else if (!twoDeviceMode) {
         // Photos and field questions need the hider's manual input (Sandbox only; in
@@ -663,7 +663,7 @@ export default function QuestionComposer({ def }: { def: QuestionDef }) {
             {playMode === "play"
               ? "The question is sent to the hider's device. They see a suggested truthful answer, confirm it once they've answered you, and then draw cards. The board updates automatically."
               : playMode === "try" && autoAnswer && autoComputable
-                ? `Try mode prepares the auto-answer on the hider's device. They can confirm it (adds ${config.size === "large" ? 20 : 10} min to the clock), or use a free Veto / reroll first.`
+                ? `Try mode prepares the auto-answer on the hider's device. They can confirm it (adds ${config.size === "large" ? 20 : 10} min to the clock), or play a Veto / Randomize card from hand (+10 min each).`
                 : playMode === "try"
                   ? "Field checks wait for the hider's device: they answer on the ground, confirm, then pick cards. The board updates automatically."
                   : autoAnswer && autoComputable

@@ -721,7 +721,7 @@ export default function SetupScreen() {
                   <strong>This device plays as</strong>
                   <p>
                     {playMode === "try"
-                      ? "Try is still a two-person game: each player gets their own device and fixed side. The hider sets their hideout and presses Start the game; auto-answers are prepared on the hider's device, where they confirm or freely veto/reroll before drawing cards."
+                      ? "Try is still a two-person game: each player gets their own device and fixed side. The hider sets their hideout and presses Start the game; auto-answers are prepared on the hider's device, where they confirm (or spend a Veto / Randomize card for +10 min) before drawing cards."
                       : "Each side only gets its own screen — no role switching and no instant answers. Start the round to open a lobby, then the other player joins with the lobby code from their own browser or device."}
                   </p>
                 </div>
@@ -774,8 +774,8 @@ export default function SetupScreen() {
                 <Info size={14} />
                 <span>
                   Try mode: auto-answers are always prepared on the hider&apos;s device. The hider confirms one to add <strong>+10 min</strong> (Small/Medium) or{" "}
-                  <strong>+20 min</strong> (Large) to the clock, or vetoes/rerolls it for free. Every time you move the seekers you add the real travel time (use the
-                  Google Maps link or enter it yourself).
+                  <strong>+20 min</strong> (Large) to the clock, or plays a Veto / Randomize card from hand (<strong>+10 min</strong> each). Every time you move the
+                  seekers you add the real travel time (use the Google Maps link or enter it yourself).
                 </span>
               </div>
             )}
@@ -1239,7 +1239,7 @@ export default function SetupScreen() {
                     <strong>Instant answers: {playMode === "try" ? "always on" : "off"}</strong>
                     <em>
                       {playMode === "try"
-                        ? "Try mode prepares each auto-answer on the hider's own device from the synced hideout. The hider confirms it (adding the answer-time penalty to the clock) or uses a free Veto / reroll before picking reward cards."
+                        ? "Try mode prepares each auto-answer on the hider's own device from the synced hideout. The hider confirms it (adding the answer-time penalty to the clock) or spends a Veto / Randomize card from hand (+10 min each) before picking reward cards."
                         : "In Play mode the seekers ask and wait; the hider gets the question on their own device, confirms the suggested answer, then draws cards."}
                     </em>
                   </span>

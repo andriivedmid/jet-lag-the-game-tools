@@ -484,7 +484,7 @@ function HiderPendingCard({ pending }: { pending: PendingQuestion }) {
   const vetoPending = useGame((s) => s.vetoPending);
   const randomizePending = useGame((s) => s.randomizePending);
   const playMode = config.playMode ?? "sandbox";
-  const freeTryVeto = playMode === "try";
+  const penalizedMode = playMode === "play" || playMode === "try";
 
   const manual = pendingUsesManualInput(pending);
   const options = manual ? manualAnswerOptions(pending) : [];
@@ -633,28 +633,26 @@ function HiderPendingCard({ pending }: { pending: PendingQuestion }) {
         <button
           type="button"
           className="mini-btn"
-          disabled={(!freeTryVeto && vetoCount === 0) || isBusy}
+          disabled={vetoCount === 0 || isBusy}
           onClick={() => vetoPending()}
-          title={freeTryVeto ? "Try mode: free Veto — no card needed" : vetoCount === 0 ? "No Veto in hand" : "Refuse the question"}
+          title={vetoCount === 0 ? "No Veto in hand" : penalizedMode ? "Spend a Veto card — refuse the question (+10 min on the clock)" : "Spend a Veto card — refuse the question"}
         >
-          🚫 Veto {freeTryVeto ? "· free" : vetoCount > 0 ? `(${vetoCount})` : ""}
+          🚫 Veto {vetoCount > 0 ? `(${vetoCount})` : ""}
         </button>
         <button
           type="button"
           className="mini-btn"
-          disabled={(!freeTryVeto && randomizeCount === 0) || isBusy}
+          disabled={randomizeCount === 0 || isBusy}
           onClick={() => randomizePending()}
-          title={freeTryVeto ? "Try mode: free reroll — no card needed" : randomizeCount === 0 ? "No Randomize in hand" : "Replace with a random unasked question"}
+          title={randomizeCount === 0 ? "No Randomize in hand" : penalizedMode ? "Spend a Randomize card — new random question (+10 min on the clock)" : "Spend a Randomize card — replace with a random unasked question"}
         >
-          🔀 Randomize {freeTryVeto ? "· free" : randomizeCount > 0 ? `(${randomizeCount})` : ""}
+          🔀 Randomize {randomizeCount > 0 ? `(${randomizeCount})` : ""}
         </button>
       </div>
       <p className="pending-tip">
-        {freeTryVeto
-          ? "Try mode: Veto and reroll are always available and free — no card is needed or spent. The auto-answer applies only after you confirm it."
-          : "Veto and Randomize are played instead of answering. A vetoed question earns no cards; a randomized one is replaced by a new random question from "}
-        {!freeTryVeto && CATEGORY_META[pending.category].label}
-        {!freeTryVeto && "."}
+        Confirming the answer always works without a card. Veto and Randomize need the matching card in hand and spend it
+        {penalizedMode ? ", adding +10 min to the clock" : ""}. A vetoed question earns no cards; a randomized one is replaced by a new random question from{" "}
+        {CATEGORY_META[pending.category].label}.
       </p>
     </div>
   );
