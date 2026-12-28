@@ -283,8 +283,11 @@ function scheduleBroadcast(force = false): void {
 
 function applyRemoteState(remote: Partial<SharedState>, isHost: boolean): void {
   const local = useGame.getState();
+  // The host's own config decides the host role; the guest is always the other side.
+  // Deriving both sides explicitly also repairs a stale/corrupted local role on reconnect.
+  const localHostRole: Role = local.config?.playRole === "hider" ? "hider" : "seeker";
   const hostStateRole: Role = remote.config?.playRole === "hider" ? "hider" : "seeker";
-  const nextRole: Role = isHost ? local.role : hostStateRole === "seeker" ? "hider" : "seeker";
+  const nextRole: Role = isHost ? localHostRole : hostStateRole === "seeker" ? "hider" : "seeker";
   const nextAuto = isHost ? local.autoAnswer : remote.config?.playMode === "try";
   applyingRemote = true;
   try {
@@ -531,20 +534,33 @@ export function ensureLobbyForGame(): void {
   const mode = cfg.playMode ?? "sandbox";
   if (mode !== "play" && mode !== "try") return;
   const hostRole: Role = cfg.playRole === "hider" ? "hider" : "seeker";
+  const guestRole: Role = hostRole === "seeker" ? "hider" : "seeker";
   const cur = useLobby.getState();
-  if (g.role === hostRole) {
+  const saved = readSession();
+  // The saved/current lobby session decides which side this device is on. Roles are fixed
+  // for the whole round, so never start a new host lobby just because `role` got stale.
+  const sessionMode = cur.mode ?? saved?.mode ?? null;
+  const sessionCode = cur.mode === "host" || cur.mode === "guest" ? cur.code : saved?.code ?? null;
+
+  if (sessionMode === "host") {
+    if (g.role !== hostRole) useGame.setState({ role: hostRole });
     if (cur.mode === "host" && cur.code && client && cur.status !== "error") return;
-    const saved = readSession();
-    hostLobby(cur.mode === "host" && cur.code ? cur.code : saved?.mode === "host" ? saved.code : undefined);
-  } else {
+    hostLobby(cur.mode === "host" && cur.code ? cur.code : sessionCode ?? undefined);
+    return;
+  }
+  if (sessionMode === "guest") {
+    if (g.role !== guestRole) useGame.setState({ role: guestRole });
     if (cur.mode === "guest" && cur.code && client && cur.status !== "error") return;
-    const saved = readSession();
-    if (saved?.mode === "guest") {
-      joinLobby(saved.code);
+    if (sessionCode) {
+      joinLobby(sessionCode);
       // Auto-retry on wake/focus until the host has reconnected to the same room code.
       sessionWasConnected = true;
     }
+    return;
   }
+  // No lobby session yet: the host device opens a new room (the guest joins with a code
+  // from Setup, which creates its guest session before entering the game screen).
+  if (g.role === hostRole) hostLobby();
 }
 
 /** Auto-reconnect after a phone wakes / connection drops (same room code, same session). */
