@@ -4348,6 +4348,22 @@ h1 {
   gap: 8px;
   margin-top: 11px;
 }
+.drawn-card,
+.pick-card,
+.hand-card {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+  touch-action: manipulation;
+}
+.hold-tip {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 1.4;
+  letter-spacing: 0.01em;
+  color: var(--muted);
+  margin-top: 7px;
+}
 .drawn-card {
   position: relative;
   text-align: left;
@@ -4582,6 +4598,35 @@ h1 {
 .modal-close:hover {
   background: var(--coral);
   color: #fff;
+}
+.card-preview-backdrop {
+  z-index: 3300;
+}
+.card-preview-modal {
+  position: relative;
+  width: min(330px, 100%);
+  animation: preview-pop 0.16s ease;
+}
+@keyframes preview-pop {
+  from {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+}
+.card-preview-modal .modal-close {
+  top: -10px;
+  right: -10px;
+  box-shadow: 2px 2px 0 var(--ink);
+}
+.card-preview-tip {
+  margin-top: 9px;
+  text-align: center;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: rgba(255, 255, 255, 0.82);
 }
 .card-face-large {
   border: 2px solid var(--ink);
@@ -4822,7 +4867,8 @@ h1 {
   outline-color: var(--ink);
   box-shadow: 3px 3px 0 var(--lime-dark);
 }
-.pick-card:disabled {
+.pick-card:disabled,
+.pick-card.maxed {
   opacity: 0.55;
 }
 .pick-card-icon {

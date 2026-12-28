@@ -52,7 +52,8 @@ import { SIZE_META } from "../lib/geo";
 import { stationEmoji } from "../lib/external";
 import type { AnswerComputation, HandCard, PendingDraw, PendingQuestion } from "../types";
 import { useTick } from "../hooks";
-import CardModal from "./CardModal";
+import CardModal, { CardPreviewModal } from "./CardModal";
+import HoldButton from "./HoldButton";
 
 function accentOf(kind: string): string {
   return kind === "time" ? "gold" : kind === "powerup" ? "sky" : "coral";
@@ -682,10 +683,12 @@ function DrawPicker({
   const pushToast = useGame((s) => s.pushToast);
   const [selected, setSelected] = useState<number[]>([]);
   const [note, setNote] = useState<string | null>(null);
+  const [previewDefId, setPreviewDefId] = useState<string | null>(null);
 
   useEffect(() => {
     setSelected([]);
     setNote(null);
+    setPreviewDefId(null);
   }, [draw.id]);
 
   const defs = draw.cards.map(getCard);
@@ -763,13 +766,20 @@ function DrawPicker({
         </div>
       )}
 
+      <p className="hold-tip">Tap a card to select it · press &amp; hold to view the full card.</p>
       <div className="drawn-grid">
         {draw.cards.map((id, i) => {
           const d = getCard(id);
           const accent = accentOf(d.kind);
           const on = selected.includes(i);
           return (
-            <button type="button" key={`${id}-${i}`} className={`drawn-card ${accent} ${on ? "selected" : ""}`} onClick={() => toggle(i)} aria-pressed={on}>
+            <HoldButton
+              key={`${id}-${i}`}
+              className={`drawn-card ${accent} ${on ? "selected" : ""}`}
+              onPress={() => toggle(i)}
+              onLongPress={() => setPreviewDefId(id)}
+              aria-pressed={on}
+            >
               <span className="drawn-check">{on && <Check size={13} strokeWidth={3.5} />}</span>
               <span className="drawn-top">
                 <span className="hand-kind">{cardKindLabel(d)}</span>
@@ -778,10 +788,11 @@ function DrawPicker({
               <span className="drawn-icon">{d.icon}</span>
               <strong>{d.title}</strong>
               <span className="drawn-text">{cardText(d, size)}</span>
-            </button>
+            </HoldButton>
           );
         })}
       </div>
+      {previewDefId && <CardPreviewModal defId={previewDefId} onClose={() => setPreviewDefId(null)} />}
 
       <div className="draw-keep-row">
         <div className="draw-count">

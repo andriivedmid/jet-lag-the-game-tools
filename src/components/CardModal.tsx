@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   AlertTriangle,
   ArrowRight,
@@ -14,6 +15,7 @@ import { cardCostText, cardKindLabel, cardText, getCard, sizedAt } from "../data
 import { CATEGORY_META } from "../data/questions";
 import { categoriesFor, handLimitOf, useGame } from "../store";
 import type { Category, HandCard } from "../types";
+import HoldButton from "./HoldButton";
 
 function cardAccent(kind: string): string {
   return kind === "time" ? "gold" : kind === "powerup" ? "sky" : "coral";
@@ -46,6 +48,8 @@ export default function CardModal({ card, onClose }: { card: HandCard; onClose: 
   const [selected, setSelected] = useState<string[]>([]);
   const [banCategory, setBanCategory] = useState<Category | null>(null);
   const [note, setNote] = useState<string | null>(null);
+  /** Card definition shown in the read-only full-card preview (opened by long-pressing a picker card). */
+  const [previewDefId, setPreviewDefId] = useState<string | null>(null);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -218,26 +222,27 @@ export default function CardModal({ card, onClose }: { card: HandCard; onClose: 
           {step === "duplicate" && (
             <>
               <p className="modal-lead">Pick any other card in your hand. Your Duplicate becomes a copy of it; the original stays.</p>
+              <p className="hold-tip">Hold a card to view the full card · tap to copy it.</p>
               <div className="hand-picker-grid">
                 {others
                   .filter((c) => getCard(c.defId).power !== "duplicate")
                   .map((c) => {
                     const d = getCard(c.defId);
                     return (
-                      <button
-                        type="button"
+                      <HoldButton
                         key={c.uid}
                         className={`pick-card ${cardAccent(d.kind)}`}
-                        onClick={() => {
+                        onPress={() => {
                           const ok = playDuplicate(card.uid, c.uid);
                           if (ok) onClose();
                         }}
+                        onLongPress={() => setPreviewDefId(c.defId)}
                       >
                         <span className="pick-card-icon">{d.icon}</span>
                         <strong>{d.title}</strong>
                         <em>{bigValue(c, size) || cardKindLabel(d)}</em>
                         {c.isCopy && <span className="copy-flag">already a copy</span>}
-                      </button>
+                      </HoldButton>
                     );
                   })}
               </div>
@@ -249,6 +254,7 @@ export default function CardModal({ card, onClose }: { card: HandCard; onClose: 
               <div className="modal-btn-row">
                 <button type="button" className="btn ghost" onClick={() => setStep("idle")}>Back</button>
               </div>
+              {previewDefId && <CardPreviewModal defId={previewDefId} onClose={() => setPreviewDefId(null)} />}
             </>
           )}
         </div>
@@ -544,25 +550,80 @@ function HandPicker({
   size: "small" | "medium" | "large";
   onToggle: (uid: string) => void;
 }) {
+  const [previewDefId, setPreviewDefId] = useState<string | null>(null);
   if (!cards.length) {
     return <div className="modal-note warn"><AlertTriangle size={14} /> No eligible cards in your hand.</div>;
   }
   return (
-    <div className="hand-picker-grid">
-      {cards.map((c) => {
-        const d = getCard(c.defId);
-        const on = selected.includes(c.uid);
-        const accent = cardAccent(d.kind);
-        return (
-          <button type="button" key={c.uid} className={`pick-card ${accent} ${on ? "selected" : ""}`} onClick={() => onToggle(c.uid)} disabled={!on && selected.length >= max}>
-            <span className="pick-card-check">{on && <Check size={13} strokeWidth={3.5} />}</span>
-            <span className="pick-card-icon">{d.icon}</span>
-            <strong>{d.title}</strong>
-            <em>{bigValue(c, size) || cardKindLabel(d)}</em>
-          </button>
-        );
-      })}
-    </div>
+    <>
+      <p className="hold-tip">Tap to select · hold to view the full card.</p>
+      <div className="hand-picker-grid">
+        {cards.map((c) => {
+          const d = getCard(c.defId);
+          const on = selected.includes(c.uid);
+          const accent = cardAccent(d.kind);
+          // At the selection limit taps are ignored, but long-press still opens the full card.
+          const maxed = !on && selected.length >= max;
+          return (
+            <HoldButton
+              key={c.uid}
+              className={`pick-card ${accent} ${on ? "selected" : ""} ${maxed ? "maxed" : ""}`}
+              onPress={() => {
+                if (!maxed) onToggle(c.uid);
+              }}
+              onLongPress={() => setPreviewDefId(c.defId)}
+              aria-disabled={maxed || undefined}
+            >
+              <span className="pick-card-check">{on && <Check size={13} strokeWidth={3.5} />}</span>
+              <span className="pick-card-icon">{d.icon}</span>
+              <strong>{d.title}</strong>
+              <em>{bigValue(c, size) || cardKindLabel(d)}</em>
+            </HoldButton>
+          );
+        })}
+      </div>
+      {previewDefId && <CardPreviewModal defId={previewDefId} onClose={() => setPreviewDefId(null)} />}
+    </>
+  );
+}
+
+/** Read-only full-card view opened by long-pressing a card in a selection grid. */
+export function CardPreviewModal({ defId, onClose }: { defId: string; onClose: () => void }) {
+  const size = useGame((s) => s.config?.size ?? "small");
+  const def = getCard(defId);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        // Capture phase: close only the preview, not the underlying card modal.
+        e.stopImmediatePropagation();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [onClose]);
+
+  const card: HandCard = { uid: `preview-${defId}`, defId };
+  const kindLabel = cardKindLabel(def);
+  const text = cardText(def, size);
+  const costText = def.kind === "curse" ? cardCostText(def, size) : null;
+  return createPortal(
+    <div
+      className="modal-backdrop card-preview-backdrop"
+      onPointerDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+      onContextMenu={(e) => e.preventDefault()}
+    >
+      <div className={`card-preview-modal ${cardAccent(def.kind)}`} role="dialog" aria-modal="true" aria-label={`${def.title} full card`}>
+        <button type="button" className="modal-close" onClick={onClose} aria-label="Close full card">
+          <X size={18} />
+        </button>
+        <CardFace card={card} def={def} kindLabel={kindLabel} text={text} costText={costText} accent={cardAccent(def.kind)} size={size} />
+        <p className="card-preview-tip">Full card · tap outside to close</p>
+      </div>
+    </div>,
+    document.body,
   );
 }
 

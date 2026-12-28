@@ -114,6 +114,7 @@ Based on the Season 20 rules and the published Expert Mode expansion:
 ## Hider cards
 
 - Every answered question deals reward cards. The hider sees them face-up and may keep **any number up to the keep limit — including zero**. With the Pocketwatch, any number of time bonuses count as one kept card.
+- **Long-press a card to view it in full:** in the reward draw, the Duplicate picker and the curse/power-up cost picker, tapping selects the card while pressing and holding (~0.45 s) opens a read-only full-card preview with the complete text, value and casting cost — the held card is not selected, played or discarded by the long press. The preview closes on tap outside, the X button or Escape.
 - Hand limit is enforced; over-limit hiders must discard before asking again, and keeping more than fits is blocked. Unwanted cards can be discarded via the bin icon or the card dialog.
 - **Time bonuses** count only if still in hand at the end of the round. The hand summary, end-screen breakdown and final total all use the same calculation (`timeBonusSummary`), including unused Duplicate copies — so the listed bonuses always add up to the total time.
 - **Power-ups:** Veto (played from a pending question), Randomize, Discard 1 Draw 2, Discard 2 Draw 3, Draw 1 / Expand Hand by 1, Duplicate, Move.
