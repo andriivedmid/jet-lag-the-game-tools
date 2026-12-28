@@ -81,6 +81,7 @@ type SharedState = Pick<
   | "screen"
   | "config"
   | "phase"
+  | "gameStarted"
   | "endgame"
   | "board"
   | "seeker"
@@ -112,6 +113,7 @@ const SHARED_KEYS: Array<keyof SharedState> = [
   "screen",
   "config",
   "phase",
+  "gameStarted",
   "endgame",
   "board",
   "seeker",

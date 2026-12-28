@@ -15,6 +15,7 @@ import {
   LoaderCircle,
   MapPin,
   Navigation,
+  Play,
   RefreshCw,
   ShieldAlert,
   Sparkles,
@@ -83,6 +84,8 @@ export default function HiderPanel() {
   const config = useGame((s) => s.config)!;
   const board = useGame((s) => s.board)!;
   const phase = useGame((s) => s.phase);
+  const gameStarted = useGame((s) => s.gameStarted);
+  const startGame = useGame((s) => s.startGame);
   const hider = useGame((s) => s.hider);
   const seeker = useGame((s) => s.seeker);
   const hand = useGame((s) => s.hand);
@@ -137,7 +140,12 @@ export default function HiderPanel() {
       (pos) => {
         setLocating(false);
         const ok = setHider({ lat: pos.coords.latitude, lng: pos.coords.longitude });
-        if (ok) pushToast("success", phase === "moving" ? "New station selected" : "Hideout set to nearest station", "Use the station dot on the map to choose a different one.");
+        if (ok)
+          pushToast(
+            "success",
+            phase === "moving" ? "New station selected" : "Hideout set to nearest station",
+            phase === "moving" ? "Use the station dot on the map to choose a different one." : "You can keep adjusting it until you press Start the game.",
+          );
       },
       (err) => {
         setLocating(false);
@@ -151,6 +159,10 @@ export default function HiderPanel() {
   const currentStation = currentStationOf(useGame.getState());
   const moveBlockedSameStation = phase === "moving" && board.stations.length > 1 && !!moveFromStationId && currentStation?.id === moveFromStationId;
   const fromStation = moveFromStationId ? board.stations.find((s) => s.id === moveFromStationId) ?? null : null;
+  // Before Start the game the hider can move freely; during Move they relocate; after Start
+  // the hideout is locked until a Move card is played.
+  const canMoveHideout = phase === "moving" || (phase === "seeking" && !gameStarted);
+  const awaitingStart = phase === "seeking" && !gameStarted;
 
   return (
     <div className="side-panel hider-panel">
@@ -161,6 +173,26 @@ export default function HiderPanel() {
           </span>
           <span>Seekers can&apos;t see this panel.</span>
         </div>
+
+        {awaitingStart && (
+          <div className="move-card placement-card">
+            <div className="move-card-head">
+              <span className="move-icon">🚀</span>
+              <div>
+                <strong>Set your hideout, then start the game</strong>
+                <p>
+                  Move your hideout as much as you like — there&apos;s no rush. Press <strong>Start the game</strong> when you&apos;re ready: the seekers&apos;
+                  clock is set to 0 and starts running, and your hideout locks. After that, only a Move card can relocate you.
+                </p>
+              </div>
+            </div>
+            <div className="move-actions">
+              <button type="button" className="btn primary" onClick={() => startGame()}>
+                <Play size={15} /> Start the game
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Secret hideout */}
         <div className="secret-card">
@@ -177,19 +209,23 @@ export default function HiderPanel() {
             <span>{formatCoord(hider)}</span>
           </div>
           <p className="secret-note">
-            Answers are computed from this station. Your hiding zone is the dashed {formatDistanceMeters(SIZE_META[size].zoneRadiusM, config.units, 2)} circle around it. Click a
-            yellow station dot, drag the pin, or use a button below to switch to another possible station.
+            Answers are computed from this station. Your hiding zone is the dashed {formatDistanceMeters(SIZE_META[size].zoneRadiusM, config.units, 2)} circle around it.{" "}
+            {awaitingStart
+              ? "Click a yellow station dot, drag the pin, or use a button below to change your station. You can keep adjusting it until you press Start the game."
+              : canMoveHideout
+                ? "Pick a different station dot, drag the pin, or use a button below, then confirm the Move."
+                : "Hideout locked. Only a Move card can relocate you to another station."}
           </p>
           <div className="secret-actions">
             <button
               type="button"
               className={`mini-btn ${pickMode === "hider" ? "active" : ""}`}
               onClick={() => setPickMode(pickMode === "hider" ? null : "hider")}
-              disabled={phase === "endgame"}
+              disabled={!canMoveHideout}
             >
               <Crosshair size={13} /> Pick station on map
             </button>
-            <button type="button" className="mini-btn" onClick={useMyLocation} disabled={locating || phase === "endgame"}>
+            <button type="button" className="mini-btn" onClick={useMyLocation} disabled={locating || !canMoveHideout}>
               {locating ? <LoaderCircle size={13} className="spin" /> : <Navigation size={13} />} Nearest to me
             </button>
           </div>
@@ -398,7 +434,7 @@ export default function HiderPanel() {
           </section>
         )}
 
-        {(phase === "seeking" || phase === "endgame") && draws.length === 0 && !pendingQuestion && (
+        {gameStarted && (phase === "seeking" || phase === "endgame") && draws.length === 0 && !pendingQuestion && (
           <section className="end-section">
             {playMode !== "play" && playMode !== "try" && (
               <button type="button" className="btn ghost wide back-to-seek" onClick={() => setRole("seeker")}>

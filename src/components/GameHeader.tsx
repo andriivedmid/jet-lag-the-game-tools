@@ -20,6 +20,7 @@ export default function GameHeader() {
   const config = useGame((s) => s.config)!;
   const role = useGame((s) => s.role);
   const phase = useGame((s) => s.phase);
+  const gameStarted = useGame((s) => s.gameStarted);
   const autoAnswer = useGame((s) => s.autoAnswer);
   const clockRunning = useGame((s) => s.clockRunning);
   const elapsedSec = useGame((s) => s.elapsedSec);
@@ -37,6 +38,7 @@ export default function GameHeader() {
 
   const now = getElapsedSec({ elapsedSec, clockRunning, clockStartedAt });
   const clockActive = phase === "seeking" || phase === "endgame";
+  const awaitingStart = phase === "seeking" && !gameStarted;
   const waitingForAnswer = !!pendingQuestion && phase !== "ended";
   const pausedWaiting = waitingForAnswer && pausedForQuestion && !clockRunning;
   const answerWindowLeft = waitingForAnswer && clockRunning && pendingPauseAt ? Math.max(0, Math.ceil((pendingPauseAt - Date.now()) / 1000)) : null;
@@ -75,17 +77,19 @@ export default function GameHeader() {
           type="button"
           className={`clock-toggle ${clockRunning && clockActive ? "running" : ""}`}
           onClick={() => (clockRunning ? pauseClock() : resumeClock())}
-          disabled={!clockActive || pausedWaiting}
+          disabled={!clockActive || pausedWaiting || awaitingStart}
           title={
-            pausedWaiting
-              ? "Clock paused while waiting for the hider's answer"
-              : answerWindowLeft !== null
-                ? "Clock runs for the answer window, then pauses if still unanswered"
-                : phase === "moving"
-                  ? "Clock paused during Move"
-                  : clockRunning
-                    ? "Pause clock"
-                    : "Resume clock"
+            awaitingStart
+              ? "Waiting for the hider to press Start the game"
+              : pausedWaiting
+                ? "Clock paused while waiting for the hider's answer"
+                : answerWindowLeft !== null
+                  ? "Clock runs for the answer window, then pauses if still unanswered"
+                  : phase === "moving"
+                    ? "Clock paused during Move"
+                    : clockRunning
+                      ? "Pause clock"
+                      : "Resume clock"
           }
           aria-label={clockRunning ? "Pause round clock" : "Resume round clock"}
         >
@@ -93,23 +97,25 @@ export default function GameHeader() {
         </button>
         <div className="clock-readout">
           <span className="clock-label">
-            {pausedWaiting
-              ? "CLOCK PAUSED · WAITING FOR ANSWER"
-              : answerWindowLeft !== null
-                ? `ANSWER WINDOW · ${formatClock(answerWindowLeft)}`
-                : phase === "moving"
-                ? "CLOCK PAUSED · MOVE IN PROGRESS"
-                : phase === "ended"
-                  ? "ROUND ENDED"
-                  : phase === "endgame"
-                    ? clockRunning
-                      ? "ENDGAME · CLOCK RUNNING"
-                      : "ENDGAME · CLOCK PAUSED"
-                    : clockRunning
-                      ? "ROUND CLOCK"
-                      : "CLOCK PAUSED"}
+            {awaitingStart
+              ? "WAITING FOR HIDER · START THE GAME"
+              : pausedWaiting
+                ? "CLOCK PAUSED · WAITING FOR ANSWER"
+                : answerWindowLeft !== null
+                  ? `ANSWER WINDOW · ${formatClock(answerWindowLeft)}`
+                  : phase === "moving"
+                    ? "CLOCK PAUSED · MOVE IN PROGRESS"
+                    : phase === "ended"
+                      ? "ROUND ENDED"
+                      : phase === "endgame"
+                        ? clockRunning
+                          ? "ENDGAME · CLOCK RUNNING"
+                          : "ENDGAME · CLOCK PAUSED"
+                        : clockRunning
+                          ? "ROUND CLOCK"
+                          : "CLOCK PAUSED"}
           </span>
-          <strong className="mono">{formatClock(now)}</strong>
+          <strong className="mono">{formatClock(awaitingStart ? 0 : now)}</strong>
         </div>
       </div>
 

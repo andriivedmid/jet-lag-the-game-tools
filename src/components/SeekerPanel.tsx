@@ -55,6 +55,7 @@ export default function SeekerPanel() {
   const config = useGame((s) => s.config)!;
   const board = useGame((s) => s.board)!;
   const phase = useGame((s) => s.phase);
+  const gameStarted = useGame((s) => s.gameStarted);
   const pendingQuestion = useGame((s) => s.pendingQuestion);
   const selectedDefId = useGame((s) => s.selectedDefId);
   const selectedCategory = useGame((s) => s.selectedCategory);
@@ -129,6 +130,20 @@ export default function SeekerPanel() {
           </div>
         </div>
 
+        {phase === "seeking" && !gameStarted && (
+          <div className="panel-banner amber">
+            <span className="banner-icon">⏳</span>
+            <div>
+              <strong>Waiting for the hider to start the game</strong>
+              <p>
+                {playMode === "sandbox"
+                  ? "Switch to Hider view, set the hideout, then press “Start the game”."
+                  : "The hider sets their station on their own device and presses “Start the game”. The clock stays at 0 until then; pressing it starts the clock at 0 and locks their hideout."}
+              </p>
+            </div>
+          </div>
+        )}
+
         {phase === "endgame" && (
           <div className="panel-banner endgame-banner">
             <span className="banner-icon">
@@ -175,7 +190,7 @@ export default function SeekerPanel() {
                 </div>
               </div>
             )}
-            {phase === "seeking" && !blocking && blockReason && (
+            {phase === "seeking" && gameStarted && !blocking && blockReason && (
               <div className="panel-banner amber">
                 <span className="banner-icon">✋</span>
                 <div>

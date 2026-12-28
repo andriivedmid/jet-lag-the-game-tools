@@ -44,9 +44,15 @@ function config(over: Partial<GameConfig> = {}): GameConfig {
   };
 }
 
-function start(over: Partial<GameConfig> = {}, autoAnswer = true, stations: TransitStation[] = STATIONS) {
+function newRound(over: Partial<GameConfig> = {}, autoAnswer = true, stations: TransitStation[] = STATIONS) {
   const ok = useGame.getState().newGame(config(over), autoAnswer, stations);
   expect(ok).toBe(true);
+}
+
+/** Start a round and let the hider press “Start the game” (the normal in-play state). */
+function start(over: Partial<GameConfig> = {}, autoAnswer = true, stations: TransitStation[] = STATIONS) {
+  newRound(over, autoAnswer, stations);
+  expect(useGame.getState().startGame()).toBe(true);
 }
 
 function def(mode: "standard" | "expert", size: "small" | "medium" | "large", category: "radar" | "photo" | "matching" | "thermometer" | "weather", indexOrLabel: number | string): QuestionDef {
@@ -822,14 +828,14 @@ describe("curses & power-ups", () => {
     expect(currentStationOf(s)?.id).toBe("node/2");
   });
 
-  it("station snapping during normal play only picks stations that are still possible", async () => {
+  it("locks the hideout during seeking once the hider has pressed Start the game", async () => {
     start({}, true);
     await askAndAnswer(def("standard", "small", "radar", "1 mi")); // keeps Near A/B/C, chops Far A/B/C
     useGame.getState().keepDraw(useGame.getState().draws[0].id, []);
-    expect(useGame.getState().setHider({ lat: STATIONS[4].lat, lng: STATIONS[4].lng })).toBe(true); // aim at Far B
-    expect(currentStationOf(useGame.getState())?.id).toBe("node/2"); // snapped to Near B (closest remaining)
-    useGame.getState().setHider({ lat: STATIONS[3].lat, lng: STATIONS[3].lng }); // aim at chopped Far A
-    expect(["node/1", "node/2", "node/3"]).toContain(currentStationOf(useGame.getState())?.id);
+    const before = { ...useGame.getState().hider };
+    expect(useGame.getState().setHider({ lat: STATIONS[4].lat, lng: STATIONS[4].lng })).toBe(false);
+    expect(useGame.getState().setHider({ lat: STATIONS[4].lat, lng: STATIONS[4].lng }, { stationId: STATIONS[4].id })).toBe(false);
+    expect(useGame.getState().hider).toEqual(before);
   });
 });
 
@@ -916,6 +922,96 @@ describe("play modes", () => {
     useGame.setState({ elapsedSec: 100 });
     useGame.getState().addTravelMinutes(20);
     expect(useGame.getState().elapsedSec).toBe(100);
+  });
+});
+
+describe("hider starts the game", () => {
+  it("waits with the clock at 0, lets the hider move freely, and blocks questions until Start the game", () => {
+    newRound({ playMode: "play", playRole: "hider" });
+    let s = useGame.getState();
+    expect(s.gameStarted).toBe(false);
+    expect(s.clockRunning).toBe(false);
+    expect(s.clockStartedAt).toBeNull();
+    expect(s.elapsedSec).toBe(0);
+    expect(askBlockReason(s)).toContain("Start the game");
+    expect(s.enterEndgame()).toBe(false);
+
+    // The hider can move whenever and as often as they like before pressing Start.
+    expect(s.setHider({ lat: STATIONS[1].lat, lng: STATIONS[1].lng })).toBe(true);
+    expect(currentStationOf(useGame.getState())?.id).toBe("node/2");
+    expect(useGame.getState().setHider({ lat: STATIONS[3].lat, lng: STATIONS[3].lng })).toBe(true);
+    expect(currentStationOf(useGame.getState())?.id).toBe("node/4");
+    s = useGame.getState();
+    expect(s.gameStarted).toBe(false);
+    expect(s.clockRunning).toBe(false);
+    expect(s.clockStartedAt).toBeNull();
+    expect(askBlockReason(s)).toContain("Start the game");
+
+    // Move can't be played before the game starts either.
+    useGame.setState({ hand: [{ uid: "mv", defId: "power-move" }] });
+    expect(useGame.getState().playMove("mv")).toBe(false);
+    expect(useGame.getState().phase).toBe("seeking");
+  });
+
+  it("pressing Start the game sets the clock to 0, starts it, and locks the hideout until a Move card is played", () => {
+    newRound({ playMode: "play", playRole: "hider" });
+    useGame.getState().setHider({ lat: STATIONS[0].lat, lng: STATIONS[0].lng });
+    const startedAt = Date.now();
+    expect(useGame.getState().startGame()).toBe(true);
+    let s = useGame.getState();
+    expect(s.gameStarted).toBe(true);
+    expect(s.elapsedSec).toBe(0);
+    expect(s.clockRunning).toBe(true);
+    expect(s.clockStartedAt).not.toBeNull();
+    expect(s.clockStartedAt!).toBeGreaterThanOrEqual(startedAt);
+    expect(askBlockReason(s)).toBeNull();
+
+    // Hideout is locked: moving during seeking is refused and leaves station/clock intact.
+    const lockedAt = { ...s.hider };
+    expect(s.setHider({ lat: STATIONS[2].lat, lng: STATIONS[2].lng })).toBe(false);
+    expect(s.setHider({ lat: STATIONS[2].lat, lng: STATIONS[2].lng }, { stationId: STATIONS[2].id })).toBe(false);
+    expect(useGame.getState().hider).toEqual(lockedAt);
+    expect(useGame.getState().clockRunning).toBe(true);
+
+    // Pressing Start again does nothing (it never resets a clock that is already running).
+    useGame.setState({ elapsedSec: 42 });
+    expect(useGame.getState().startGame()).toBe(false);
+    expect(useGame.getState().elapsedSec).toBe(42);
+
+    // Playing Move unlocks relocation only for that move; confirming relocks the hideout.
+    useGame.setState({ hand: [{ uid: "mv", defId: "power-move" }] });
+    expect(useGame.getState().playMove("mv")).toBe(true);
+    expect(useGame.getState().phase).toBe("moving");
+    expect(useGame.getState().setHider({ lat: STATIONS[2].lat, lng: STATIONS[2].lng })).toBe(true);
+    expect(currentStationOf(useGame.getState())?.id).toBe("node/3");
+    useGame.getState().confirmMove();
+    s = useGame.getState();
+    expect(s.phase).toBe("seeking");
+    expect(s.gameStarted).toBe(true);
+    expect(s.clockRunning).toBe(true);
+    expect(currentStationOf(s)?.id).toBe("node/3");
+    expect(s.setHider({ lat: STATIONS[0].lat, lng: STATIONS[0].lng })).toBe(false);
+    expect(currentStationOf(useGame.getState())?.id).toBe("node/3");
+  });
+
+  it("covers Try and Sandbox too: the clock stays at 0 until the hider presses Start the game", () => {
+    for (const playMode of ["try", "sandbox"] as const) {
+      newRound({ playMode });
+      let s = useGame.getState();
+      expect(s.gameStarted).toBe(false);
+      expect(s.clockRunning).toBe(false);
+      expect(s.clockStartedAt).toBeNull();
+      expect(s.elapsedSec).toBe(0);
+      expect(askBlockReason(s)).toContain("Start the game");
+      s.resumeClock(); // manual resume can't start the clock before Start the game
+      expect(useGame.getState().clockRunning).toBe(false);
+      expect(useGame.getState().startGame()).toBe(true);
+      s = useGame.getState();
+      expect(s.gameStarted).toBe(true);
+      expect(s.clockRunning).toBe(true);
+      expect(s.elapsedSec).toBe(0);
+      expect(askBlockReason(s)).toBeNull();
+    }
   });
 });
 
@@ -1073,7 +1169,8 @@ describe("endgame", () => {
   it("keeps the current hideout area while the hider moves inside it, even if another station is closer", () => {
     const A: TransitStation = { id: "A", name: "Station A", lat: 37.7749, lng: -122.4194, kind: "subway" };
     const B: TransitStation = { id: "B", name: "Station B", lat: 37.7765, lng: -122.4194, kind: "subway" }; // ~178 m from A
-    start({ hiderStart: { lat: A.lat, lng: A.lng } }, true, [A, B]);
+    // Before Start the game the hider can adjust the hideout freely; zone-sticky snapping applies.
+    newRound({ hiderStart: { lat: A.lat, lng: A.lng } }, true, [A, B]);
     expect(currentStationOf(useGame.getState())?.id).toBe("A");
 
     // Inside A's 400 m zone but much closer to B (~22 m): must remain in A's area, not jump.

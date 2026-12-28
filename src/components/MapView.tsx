@@ -41,6 +41,7 @@ export default function MapView() {
   const config = useGame((s) => s.config)!;
   const role = useGame((s) => s.role);
   const phase = useGame((s) => s.phase);
+  const gameStarted = useGame((s) => s.gameStarted);
   const seeker = useGame((s) => s.seeker);
   const hider = useGame((s) => s.hider);
   const pickMode = useGame((s) => s.pickMode);
@@ -93,6 +94,9 @@ export default function MapView() {
     }
   }, []);
   const showHider = role === "hider" || phase === "ended";
+  // The hider can move freely before Start the game and while relocating with a Move card;
+  // after Start the hideout is locked until another Move card is played.
+  const canMoveHideout = phase === "moving" || (phase === "seeking" && !gameStarted);
   // Seekers play on the plain map (stations as dots, board outlined) without zone highlights
   // until the round ends. Hiders always see the organic zone overlay.
   const showStationAreas = role === "hider" || phase === "ended";
@@ -862,7 +866,7 @@ export default function MapView() {
       if (!hiderRef.current) {
         const m = L.marker([hider.lat, hider.lng], {
           icon: HIDER_ICON,
-          draggable: role === "hider" && (phase === "seeking" || phase === "moving"),
+          draggable: role === "hider" && canMoveHideout,
           zIndexOffset: 1100,
         }).addTo(map);
         m.on("dragend", () => {
@@ -877,7 +881,7 @@ export default function MapView() {
       } else {
         hiderRef.current.setLatLng([hider.lat, hider.lng]);
         if (hiderRef.current.dragging) {
-          if (role === "hider" && (phase === "seeking" || phase === "moving")) hiderRef.current.dragging.enable();
+          if (role === "hider" && canMoveHideout) hiderRef.current.dragging.enable();
           else hiderRef.current.dragging.disable();
         }
       }
@@ -906,7 +910,7 @@ export default function MapView() {
         hiderZoneRef.current = null;
       }
     }
-  }, [showHider, hider.lat, hider.lng, role, phase, zoneRadiusM]);
+  }, [showHider, hider.lat, hider.lng, role, phase, zoneRadiusM, gameStarted]);
 
   // Map preview layers (radar circle / thermometer line / POI dots)
   useEffect(() => {
@@ -940,6 +944,10 @@ export default function MapView() {
           moveSeekers(p);
           st.pushToast("success", "Seekers moved to your location", formatCoord(p));
         } else {
+          if (st.phase === "seeking" && st.gameStarted) {
+            st.pushToast("error", "Hideout locked", "Play a Move card to relocate to another station.");
+            return;
+          }
           const before = st.hider;
           const ok = st.setHider(p);
           if (ok) {
@@ -967,7 +975,14 @@ export default function MapView() {
     );
   };
 
-  const pickLabel = role === "seeker" ? "Move seekers on map" : phase === "moving" ? "Pick a different station on map" : "Move hideout to nearest station";
+  const pickLabel =
+    role === "seeker"
+      ? "Move seekers on map"
+      : phase === "moving"
+        ? "Pick a different station on map"
+        : canMoveHideout
+          ? "Move hideout to nearest station"
+          : "Hideout locked — play a Move card to relocate";
 
   return (
     <div className="map-wrap">
@@ -1049,13 +1064,21 @@ export default function MapView() {
         <button type="button" className="icon-btn map" onClick={fitBoard} aria-label="Fit board" title="Fit the game board">
           <Maximize2 size={16} />
         </button>
-        <button type="button" className="icon-btn map accent" onClick={useMyLocation} disabled={locating} aria-label="Use my location" title="Use my current location">
+        <button
+          type="button"
+          className="icon-btn map accent"
+          onClick={useMyLocation}
+          disabled={locating || (role === "hider" && !canMoveHideout)}
+          aria-label="Use my location"
+          title={role === "hider" && !canMoveHideout ? "Hideout locked — play a Move card to relocate" : "Use my current location"}
+        >
           {locating ? <LocateFixed size={17} className="spin" /> : <Navigation size={17} />}
         </button>
         <button
           type="button"
           className={`icon-btn map ${pickMode ? "active" : ""}`}
           onClick={() => setPickMode(pickMode ? null : role === "hider" ? "hider" : "seeker")}
+          disabled={role === "hider" && !canMoveHideout}
           aria-label={pickLabel}
           title={pickLabel}
         >

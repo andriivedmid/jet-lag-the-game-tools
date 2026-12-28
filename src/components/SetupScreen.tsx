@@ -644,7 +644,7 @@ export default function SetupScreen() {
       {
         ...cfg,
         playMode,
-        playRole: playMode === "play" ? cfg.playRole ?? "seeker" : undefined,
+        playRole: playMode === "play" || playMode === "try" ? cfg.playRole ?? "seeker" : undefined,
         hiderStart: { lat: hiderStation.lat, lng: hiderStation.lng },
         hiderName: cfg.hiderName.trim() || "Hider",
         seekerName: cfg.seekerName.trim() || "Seekers",
@@ -721,7 +721,7 @@ export default function SetupScreen() {
                   <strong>This device plays as</strong>
                   <p>
                     {playMode === "try"
-                      ? "Try is still a two-person game: each player gets their own device and fixed side. Instant answers run on the seeker's side, card draws happen on the hider's device, and both share the lobby."
+                      ? "Try is still a two-person game: each player gets their own device and fixed side. The hider sets their hideout and presses Start the game; auto-answers are prepared on the hider's device, where they confirm or freely veto/reroll before drawing cards."
                       : "Each side only gets its own screen — no role switching and no instant answers. Start the round to open a lobby, then the other player joins with the lobby code from their own browser or device."}
                   </p>
                 </div>
@@ -773,8 +773,9 @@ export default function SetupScreen() {
               <div className="mode-note try">
                 <Info size={14} />
                 <span>
-                  Try mode: instant answers are always on. Every auto-answered question adds <strong>+10 min</strong> (Small/Medium) or <strong>+20 min</strong>{" "}
-                  (Large) to the clock, and every time you move the seekers you add the real travel time (use the Google Maps link or enter it yourself).
+                  Try mode: auto-answers are always prepared on the hider&apos;s device. The hider confirms one to add <strong>+10 min</strong> (Small/Medium) or{" "}
+                  <strong>+20 min</strong> (Large) to the clock, or vetoes/rerolls it for free. Every time you move the seekers you add the real travel time (use the
+                  Google Maps link or enter it yourself).
                 </span>
               </div>
             )}
@@ -1152,7 +1153,7 @@ export default function SetupScreen() {
                   <h2>Place the players</h2>
                   <p>
                     Seekers start anywhere inside the {cityMode ? "city boundary" : "circle"}. The hider&apos;s hideout is a transit station — hand the device over for this
-                    bit.
+                    bit. In the game, the hider can keep adjusting the hideout until they press <strong>Start the game</strong>, which sets the clock to 0 and locks the station.
                   </p>
                 </div>
               </div>
@@ -1238,7 +1239,7 @@ export default function SetupScreen() {
                     <strong>Instant answers: {playMode === "try" ? "always on" : "off"}</strong>
                     <em>
                       {playMode === "try"
-                        ? "Try mode answers automatically on the seeker's device from the hider's synced spot and adds the answer-time penalty to the clock; the hider still picks cards on their own device."
+                        ? "Try mode prepares each auto-answer on the hider's own device from the synced hideout. The hider confirms it (adding the answer-time penalty to the clock) or uses a free Veto / reroll before picking reward cards."
                         : "In Play mode the seekers ask and wait; the hider gets the question on their own device, confirms the suggested answer, then draws cards."}
                     </em>
                   </span>

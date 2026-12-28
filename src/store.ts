@@ -110,6 +110,8 @@ interface PersistedState {
   screen: "setup" | "game";
   config: GameConfig | null;
   phase: Phase;
+  /** False until the hider presses “Start the game”: the clock stays at 0 and questions wait. */
+  gameStarted: boolean;
   /** Snapshot of the endgame zone and the exact seekers' location when endgame started. */
   endgame: EndgameState | null;
   role: Role;
@@ -153,6 +155,8 @@ export interface GameStore extends PersistedState {
   toasts: Toast[];
 
   newGame: (config: GameConfig, autoAnswer?: boolean, stations?: TransitStation[]) => boolean;
+  /** Hider presses “Start the game”: starts the clock at 0 and locks the hideout. */
+  startGame: () => boolean;
   resetToSetup: () => void;
   setRole: (role: Role) => void;
   setAutoAnswer: (v: boolean) => void;
@@ -200,6 +204,7 @@ function initialPersisted(): PersistedState {
     screen: "setup",
     config: null,
     phase: "seeking",
+    gameStarted: false,
     endgame: null,
     role: "seeker",
     autoAnswer: true,
@@ -312,6 +317,7 @@ export function expertAskedInCycle(
 
 export function askBlockReason(s: PersistedState): string | null {
   if (s.screen !== "game" || !s.config) return "No game in progress.";
+  if (s.phase === "seeking" && !s.gameStarted) return "The hider hasn't pressed “Start the game” yet.";
   if (s.phase === "moving") return "The hider is relocating — questions are paused.";
   if (s.phase === "ended") return "This round has ended.";
   if (s.pendingQuestion) return "The hider hasn't answered the last question yet.";
@@ -421,6 +427,7 @@ export const useGame = create<GameStore>()(
           screen: "game",
           config: { ...config, transitTypes, playMode },
           phase: "seeking",
+          gameStarted: false,
           endgame: null,
           role: (playMode === "play" || playMode === "try") && config.playRole === "hider" ? "hider" : "seeker",
           autoAnswer: resolvedAutoAnswer,
@@ -447,8 +454,8 @@ export const useGame = create<GameStore>()(
           flags: { handLimitDelta: 0, freeNextQuestion: false },
           bonusMinutes: 0,
           elapsedSec: 0,
-          clockRunning: true,
-          clockStartedAt: Date.now(),
+          clockRunning: false,
+          clockStartedAt: null,
           pausedForQuestion: false,
           pendingPauseAt: null,
           history: [],
@@ -469,14 +476,34 @@ export const useGame = create<GameStore>()(
           `${total} possible transit station${total === 1 ? "" : "s"}. ` +
             (config.mode === "expert"
               ? "You begin with a Veto in hand. Wrong yes/no guesses pay the hider double."
-              : "The seekers' clock is running. Ask your first question!"),
+              : "The hider sets their hideout and presses Start the game to start the clock."),
         );
+        return true;
+      },
+
+      startGame: () => {
+        const s = get();
+        if (!s.config || !s.board || s.screen !== "game") return false;
+        if (s.phase !== "seeking" || s.gameStarted) return false;
+        const now = Date.now();
+        set({
+          gameStarted: true,
+          elapsedSec: 0,
+          clockRunning: true,
+          clockStartedAt: now,
+          pausedForQuestion: false,
+          pendingPauseAt: null,
+          moveFromStationId: null,
+          pickMode: null,
+        });
+        get().pushToast("success", "Game started — clock set to 0", "Your hideout is locked. Only a Move card can relocate you now.");
         return true;
       },
 
       resetToSetup: () => {
         set({
           screen: "setup",
+          gameStarted: false,
           endgame: null,
           pausedForQuestion: false,
           pendingPauseAt: null,
@@ -527,6 +554,11 @@ export const useGame = create<GameStore>()(
         const s = get();
         if (!s.board || !s.config) return false;
         if (s.phase === "endgame") return false; // hideout is locked once endgame starts
+        if (s.phase === "seeking" && s.gameStarted) {
+          // Once the hider has pressed “Start the game”, only a Move card can relocate them.
+          get().pushToast("error", "Hideout locked", "Play a Move card to relocate to another station.");
+          return false;
+        }
         const mask = decodeMask(s.board.mask);
         // Normal play: the hideout must be one of the remaining possible stations.
         // During Move: any station except the one being left (if there is another).
@@ -618,6 +650,10 @@ export const useGame = create<GameStore>()(
       enterEndgame: () => {
         const s = get();
         if (!s.config || !s.board || s.phase !== "seeking") return false;
+        if (!s.gameStarted) {
+          get().pushToast("error", "Game hasn't started", "Wait for the hider to press “Start the game”.");
+          return false;
+        }
         const zoneRadiusM = SIZE_META[s.config.size].zoneRadiusM;
         // The seekers must actually be inside the hider's hiding zone (exact seeker coords,
         // not the nearest station or a snapped point).
@@ -1193,6 +1229,10 @@ export const useGame = create<GameStore>()(
           get().pushToast("error", "Can't play Move right now");
           return false;
         }
+        if (!s.gameStarted) {
+          get().pushToast("error", "Start the game first", "Press “Start the game” in the hider panel before playing Move.");
+          return false;
+        }
         if (s.pendingQuestion) {
           get().pushToast("error", "Answer the open question first", "Move can be played once the pending question is resolved.");
           return false;
@@ -1270,6 +1310,7 @@ export const useGame = create<GameStore>()(
         set({
           board: { ...s.board, mask: encodeMask(cells), areaOps: [], manualRuledOut: [], autoRuledOut: [], remaining: total },
           phase: "seeking",
+          gameStarted: true,
           moveFromStationId: null,
           pausedForQuestion: false,
           pendingPauseAt: null,
@@ -1579,6 +1620,8 @@ export const useGame = create<GameStore>()(
 
       resumeClock: () => {
         const s = get();
+        // Before the hider presses “Start the game” the clock is held at 0.
+        if (s.phase === "seeking" && !s.gameStarted) return;
         // Auto-paused for a pending answer: it resumes by itself once the hider responds.
         if (s.pendingQuestion && s.pausedForQuestion) return;
         if (s.clockRunning || (s.phase !== "seeking" && s.phase !== "endgame")) return;

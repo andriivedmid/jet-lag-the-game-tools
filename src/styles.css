@@ -3801,6 +3801,9 @@ h1 {
   margin-bottom: 12px;
   box-shadow: 3px 3px 0 var(--ink);
 }
+.move-card.placement-card {
+  background: var(--lime-soft);
+}
 .move-card-head {
   display: flex;
   gap: 9px;
