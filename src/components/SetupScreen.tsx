@@ -23,6 +23,7 @@ import type { GameConfig, GameSize, LatLng, Mode, PlayMode, Role, TransitKind, T
 import { PLACE_PRESETS, type PlacePreset } from "../data/presets";
 import { PLAY_MODE_NAMES } from "../data/playModes";
 import { clearLobbySession, joinLobby, useLobby } from "../lib/lobby";
+import { shortBuildId } from "../lib/appVersion";
 import { TRANSIT_FILTERS, activeStationsForTypes, normalizeTransitTypes } from "../data/transit";
 import {
   SIZE_META,
@@ -1273,6 +1274,7 @@ export default function SetupScreen() {
               <span>
                 <Sparkles size={14} /> {deckSummary.total}-card {cfg.mode === "expert" ? "Expert" : "hider"} deck
               </span>
+              <span className="cta-build">Build {shortBuildId()}</span>
             </div>
           </div>
 

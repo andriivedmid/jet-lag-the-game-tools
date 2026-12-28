@@ -13,6 +13,7 @@ import { getElapsedSec, useGame } from "../store";
 import { formatClock } from "../lib/geo";
 import { SIZE_META } from "../lib/geo";
 import { useTick } from "../hooks";
+import { shortBuildId } from "../lib/appVersion";
 import Logo from "./Logo";
 import LobbyChip from "./LobbyChip";
 
@@ -169,6 +170,7 @@ export default function GameHeader() {
                 <Home size={15} /> Back to setup
               </button>
               <p>Current round is saved automatically in this browser, but leaving abandons the run.</p>
+              <p className="gh-build">Build {shortBuildId()}</p>
             </div>
           </>
         )}

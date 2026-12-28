@@ -7,10 +7,11 @@ import type { Role } from "../types";
 /**
  * Lobby transport for the two-device Play/Try modes.
  *
- * Messages go through a public MQTT-over-WebSocket broker (no WebRTC NAT traversal, no
- * peer-to-peer connection to hang on "connecting"). The room code deterministically picks
- * the broker, so both devices meet on the same topic. Host snapshots are retained by the
- * broker, so a joining guest immediately receives the current game.
+ * Messages go through public MQTT-over-WebSocket relays (no WebRTC NAT traversal, no
+ * peer-to-peer connection to hang on "connecting"). Every device connects to ALL relays
+ * in parallel and publishes/subscribes on the same room topic on each, so one dead or
+ * region-blocked broker cannot stop the room. Host snapshots are retained on each relay,
+ * so a joining guest immediately receives the current game from whichever relay works.
  */
 
 type LobbyMode = "host" | "guest";
@@ -31,10 +32,16 @@ export const useLobby = create<LobbyState>(() => ({
   error: null,
 }));
 
-const BROKERS = ["wss://broker.emqx.io:8084/mqtt", "wss://broker.hivemq.com:8884/mqtt", "wss://test.mosquitto.org:8081/mqtt"];
+const BROKERS = [
+  "wss://broker.emqx.io:8084/mqtt",
+  "wss://broker.hivemq.com:8884/mqtt",
+  "wss://broker-cn.emqx.io:8084/mqtt",
+];
 const TOPIC_PREFIX = "hsc/play/v1/";
 const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const SESSION_KEY = "hsc-lobby-session-v1";
+const BROKER_CONNECT_TIMEOUT_MS = 6000;
+const JOIN_REPLY_TIMEOUT_MS = 9000;
 
 interface LobbySession {
   mode: LobbyMode;
@@ -64,11 +71,20 @@ function writeSession(session: LobbySession | null): void {
   }
 }
 
+interface RelayConn {
+  url: string;
+  client: MqttClient;
+  /** Subscribed successfully and still usable. */
+  ready: boolean;
+  failed: boolean;
+  connectTimer: ReturnType<typeof setTimeout> | null;
+}
+
 let sessionWasConnected = false;
 
-let client: MqttClient | null = null;
+let conns: RelayConn[] = [];
+let lobbyGen = 0;
 let activeTopic = "";
-let activeBroker = "";
 let myClientId = "";
 let applyingRemote = false;
 let sendTimer: ReturnType<typeof setTimeout> | null = null;
@@ -158,14 +174,12 @@ function makeClientId(): string {
   return `hsc_${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36)}`;
 }
 
-function codeHash(code: string): number {
-  let h = 0;
-  for (let i = 0; i < code.length; i++) h = (h * 31 + code.charCodeAt(i)) >>> 0;
-  return h;
-}
-
-function brokerFor(code: string): string {
-  return BROKERS[codeHash(code) % BROKERS.length];
+function brokerHost(url: string): string {
+  try {
+    return new URL(url).host;
+  } catch {
+    return url;
+  }
 }
 
 /** Gzip+base64 payloads keep large board snapshots well under broker packet limits. */
@@ -211,29 +225,37 @@ function clearTimers(): void {
   }
 }
 
+function closeRelay(conn: RelayConn, clearRetained: boolean, topic: string): void {
+  if (conn.connectTimer) {
+    clearTimeout(conn.connectTimer);
+    conn.connectTimer = null;
+  }
+  conn.failed = true;
+  conn.ready = false;
+  try {
+    // Clear the retained host snapshot so a future guest doesn't receive a stale game.
+    if (clearRetained && topic && conn.client.connected) conn.client.publish(topic, "", { retain: true, qos: 1 });
+    conn.client.end(true);
+  } catch {
+    // ignore
+  }
+}
+
 function resetLobby(error: string | null = null, clearSession = false): void {
+  lobbyGen += 1;
   clearTimers();
   if (clearSession) {
     writeSession(null);
     sessionWasConnected = false;
   }
-  const oldClient = client;
+  const oldConns = conns;
   const oldTopic = activeTopic;
   const wasHost = useLobby.getState().mode === "host";
-  client = null;
+  conns = [];
   activeTopic = "";
-  activeBroker = "";
   lastSent = "";
   sendChain = Promise.resolve();
-  if (oldClient) {
-    try {
-      // Clear the retained host snapshot so a future guest doesn't receive a stale game.
-      if (wasHost && oldTopic && oldClient.connected) oldClient.publish(oldTopic, "", { retain: true, qos: 1 });
-      oldClient.end(true);
-    } catch {
-      // ignore
-    }
-  }
+  for (const conn of oldConns) closeRelay(conn, wasHost, oldTopic);
   useLobby.setState({
     mode: null,
     code: null,
@@ -247,9 +269,15 @@ function hostRole(): Role {
   return useGame.getState().config?.playRole === "hider" ? "hider" : "seeker";
 }
 
+function hasActiveRelay(): boolean {
+  return conns.some((c) => !c.failed);
+}
+
 function publishCurrent(retain: boolean): void {
   const lobby = useLobby.getState();
-  if (!lobby.mode || !client) return;
+  if (!lobby.mode || !conns.length) return;
+  const ready = conns.filter((c) => c.ready && !c.failed && c.client.connected);
+  if (!ready.length) return;
   const snap = sharedSnapshot();
   const json = JSON.stringify(snap);
   if (!retain && json === lastSent) return; // host retained snapshots are always refreshed
@@ -258,13 +286,16 @@ function publishCurrent(retain: boolean): void {
     lobby.mode === "host"
       ? { type: "state", from: myClientId, hostRole: hostRole(), state: snap }
       : { type: "update", from: myClientId, state: snap };
-  const myClient = client;
+  const gen = lobbyGen;
   const topic = activeTopic;
   sendChain = sendChain
     .then(async () => {
       const payload = await encodeMessage(msg);
-      if (client === myClient && myClient.connected) {
-        myClient.publish(topic, payload, { qos: 1, retain });
+      if (gen !== lobbyGen) return;
+      for (const conn of conns) {
+        if (conn.ready && !conn.failed && conn.client.connected) {
+          conn.client.publish(topic, payload, { qos: 1, retain });
+        }
       }
     })
     .catch(() => {
@@ -361,91 +392,125 @@ async function onMessage(topic: string, payload: Uint8Array | string): Promise<v
   }
 }
 
-function connectBroker(code: string, onReady: (c: MqttClient) => void, onFailure: (message: string) => void): void {
-  const broker = brokerFor(code);
-  activeBroker = broker;
-  myClientId = makeClientId();
+function connectAllBrokers(code: string, onBrokerReady: (conn: RelayConn) => void, onAllFailed: (message: string) => void): void {
+  const gen = lobbyGen;
   activeTopic = `${TOPIC_PREFIX}${code}`;
-  let settled = false;
-  let c: MqttClient;
-  try {
-    c = mqtt.connect(broker, {
-      clientId: myClientId,
-      clean: true,
-      reconnectPeriod: 0,
-      connectTimeout: 10000,
-      keepalive: 30,
-      protocolVersion: 4,
-    });
-  } catch (err) {
-    onFailure(err instanceof Error ? err.message : "Could not start lobby connection.");
-    return;
-  }
-  client = c;
-  const fail = (message: string) => {
-    if (settled) return;
-    settled = true;
-    clearTimers();
+  myClientId = makeClientId();
+  conns = [];
+  let lastError = "";
+  let failedNotified = false;
+
+  const failAllRelays = () => {
+    if (gen !== lobbyGen || failedNotified) return;
+    if (conns.some((c) => !c.failed)) return;
+    if (conns.some((c) => c.ready && c.client.connected)) return;
+    failedNotified = true;
     const cur = useLobby.getState();
-    if (cur.mode && client === c) {
+    const message = lastError
+      ? `Lobby connection failed on all relays (${lastError}). Check your connection and retry.`
+      : "Could not reach any lobby relay. Check your internet connection and retry.";
+    for (const conn of conns) closeRelay(conn, false, "");
+    if (cur.mode) useLobby.setState({ status: "error", connected: false, error: message });
+    onAllFailed(message);
+  };
+
+  for (const url of BROKERS) {
+    let c: MqttClient;
+    try {
+      c = mqtt.connect(url, {
+        clientId: myClientId,
+        clean: true,
+        reconnectPeriod: 0,
+        connectTimeout: BROKER_CONNECT_TIMEOUT_MS,
+        keepalive: 30,
+        protocolVersion: 4,
+      });
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : "Could not start lobby connection.";
+      continue;
+    }
+    const conn: RelayConn = { url, client: c, ready: false, failed: false, connectTimer: null };
+    conns.push(conn);
+    let settled = false; // connect + subscribe finished for this relay
+    let failed = false; // this relay is unusable
+
+    const failConn = (message: string) => {
+      if (failed || settled || gen !== lobbyGen) return;
+      failed = true;
+      if (conn.connectTimer) {
+        clearTimeout(conn.connectTimer);
+        conn.connectTimer = null;
+      }
+      conn.failed = true;
+      lastError = message;
       try {
         c.end(true);
       } catch {
         // ignore
       }
-      if (client === c) client = null;
-      useLobby.setState({ status: "error", connected: false, error: message });
-    }
-  };
-  c.on("connect", () => {
-    if (settled || client !== c) return;
-    settled = true;
-    if (joinTimeout) {
-      clearTimeout(joinTimeout);
-      joinTimeout = null;
-    }
-    c.subscribe(activeTopic, { qos: 1 }, (err) => {
-      if (err) {
-        if (client === c) {
-          client = null;
-          useLobby.setState({ status: "error", connected: false, error: "Could not subscribe to the lobby channel." });
+      failAllRelays();
+    };
+
+    conn.connectTimer = setTimeout(() => {
+      failConn(`${brokerHost(url)} timed out`);
+    }, BROKER_CONNECT_TIMEOUT_MS + 1500);
+
+    c.on("connect", () => {
+      if (failed || settled || gen !== lobbyGen) return;
+      c.subscribe(activeTopic, { qos: 1 }, (err) => {
+        if (failed || settled || gen !== lobbyGen) return;
+        if (err) {
+          failConn(`could not subscribe on ${brokerHost(url)} (${err.message})`);
+          return;
         }
+        settled = true;
+        if (conn.connectTimer) {
+          clearTimeout(conn.connectTimer);
+          conn.connectTimer = null;
+        }
+        conn.ready = true;
+        onBrokerReady(conn);
+      });
+    });
+    c.on("message", (topic: string, payload: Uint8Array | string) => {
+      if (gen === lobbyGen) void onMessage(topic, payload);
+    });
+    c.on("error", (err: Error) => {
+      if (failed || settled || gen !== lobbyGen) return;
+      failConn(`${brokerHost(url)}: ${err?.message ?? "network error"}`);
+    });
+    c.on("close", () => {
+      if (gen !== lobbyGen) return;
+      if (!settled) {
+        failConn(`${brokerHost(url)} closed before connecting`);
         return;
       }
-      onReady(c);
+      if (failed) return;
+      failed = true;
+      conn.failed = true;
+      conn.ready = false;
+      // One relay dropping is fine as long as another relay is still ready; only fail
+      // the lobby when every connected relay is gone and none are still connecting.
+      if (!conns.some((k) => !k.failed)) {
+        const cur = useLobby.getState();
+        if (!cur.mode) return;
+        useLobby.setState({
+          status: "error",
+          connected: false,
+          error: cur.connected ? "Lobby connection lost on all relays. Retry or rejoin." : "Lobby connection closed on all relays. Retry.",
+        });
+        onAllFailed("Lobby connection closed on all relays.");
+      }
     });
-  });
-  c.on("message", (topic: string, payload: Uint8Array | string) => {
-    void onMessage(topic, payload);
-  });
-  c.on("error", (err: Error) => {
-    fail(`Lobby connection failed: ${err?.message ?? "network error"}. Check your connection and retry.`);
-  });
-  c.on("close", () => {
-    if (client !== c) return;
-    const cur = useLobby.getState();
-    if (!cur.mode) return;
-    if (!settled) {
-      fail("Lobby connection closed before connecting. Retry.");
-      return;
-    }
-    client = null;
-    useLobby.setState({
-      status: "error",
-      connected: false,
-      error: cur.connected ? "Lobby connection lost. Retry or rejoin." : "Lobby connection closed. Retry.",
-    });
-  });
-  // Hard handshake timeout so the UI never sits on "connecting…" forever.
-  joinTimeout = setTimeout(() => {
-    fail("Lobby connection timed out. Check your internet connection and retry.");
-  }, 12000);
+  }
+
+  if (!conns.length) failAllRelays();
 }
 
 /** Host a Play/Try round: creates (or resumes) a room code and waits for the other device. */
 export function hostLobby(inputCode?: string): void {
   const current = useLobby.getState();
-  if (current.mode === "host" && current.code && client && current.status !== "error") return;
+  if (current.mode === "host" && current.code && hasActiveRelay() && current.status !== "error") return;
   const saved = readSession();
   const code = (
     inputCode ??
@@ -457,17 +522,15 @@ export function hostLobby(inputCode?: string): void {
   sessionWasConnected = false;
   writeSession({ mode: "host", code });
   useLobby.setState({ mode: "host", code, status: "starting", connected: false, error: null });
-  connectBroker(
+  connectAllBrokers(
     code,
-    () => {
-      if (joinTimeout) {
-        clearTimeout(joinTimeout);
-        joinTimeout = null;
-      }
+    (conn) => {
       if (useLobby.getState().mode !== "host") return;
-      useLobby.setState({ status: "waiting", connected: false, error: null });
-      // Publish the retained host snapshot immediately; guests get it the moment they subscribe.
-      scheduleBroadcast(true);
+      const cur = useLobby.getState();
+      if (cur.status !== "connected") useLobby.setState({ status: "waiting", connected: false, error: null });
+      // Publish the retained host snapshot immediately on every ready relay; guests get it
+      // the moment they subscribe to whichever relay reaches them.
+      if (conn.ready) scheduleBroadcast(true);
     },
     (message) => {
       const cur = useLobby.getState();
@@ -487,17 +550,24 @@ export function joinLobby(rawCode: string): void {
   sessionWasConnected = false;
   writeSession({ mode: "guest", code });
   useLobby.setState({ mode: "guest", code, status: "joining", connected: false, error: null });
-  connectBroker(
+  connectAllBrokers(
     code,
-    (c) => {
+    (conn) => {
       if (useLobby.getState().mode !== "guest") return;
-      // Ask the host to (re)publish its retained state, and keep a hard timeout for a reply.
-      c.publish(activeTopic, JSON.stringify({ type: "hello", from: myClientId }), { qos: 1 });
-      joinTimeout = setTimeout(() => {
-        if (useLobby.getState().mode === "guest" && useLobby.getState().status !== "connected") {
-          failJoin(code);
-        }
-      }, 12000);
+      // Ask the host to (re)publish its retained state on this relay too.
+      try {
+        conn.client.publish(activeTopic, JSON.stringify({ type: "hello", from: myClientId }), { qos: 1 });
+      } catch {
+        // ignore transient publish errors; the retained snapshot may already be on this relay
+      }
+      if (!joinTimeout) {
+        joinTimeout = setTimeout(() => {
+          joinTimeout = null;
+          if (useLobby.getState().mode === "guest" && useLobby.getState().status !== "connected") {
+            failJoin(code);
+          }
+        }, JOIN_REPLY_TIMEOUT_MS);
+      }
     },
     (message) => {
       const cur = useLobby.getState();
@@ -544,13 +614,13 @@ export function ensureLobbyForGame(): void {
 
   if (sessionMode === "host") {
     if (g.role !== hostRole) useGame.setState({ role: hostRole });
-    if (cur.mode === "host" && cur.code && client && cur.status !== "error") return;
+    if (cur.mode === "host" && cur.code && hasActiveRelay() && cur.status !== "error") return;
     hostLobby(cur.mode === "host" && cur.code ? cur.code : sessionCode ?? undefined);
     return;
   }
   if (sessionMode === "guest") {
     if (g.role !== guestRole) useGame.setState({ role: guestRole });
-    if (cur.mode === "guest" && cur.code && client && cur.status !== "error") return;
+    if (cur.mode === "guest" && cur.code && hasActiveRelay() && cur.status !== "error") return;
     if (sessionCode) {
       joinLobby(sessionCode);
       // Auto-retry on wake/focus until the host has reconnected to the same room code.
@@ -575,7 +645,7 @@ export function reconnectLobbyIfNeeded(): void {
 // Broadcast every shared game change (coalesced to one message per tick).
 useGame.subscribe((state, prev) => {
   if (applyingRemote) return;
-  if (!useLobby.getState().mode || !client) return;
+  if (!useLobby.getState().mode || !hasActiveRelay()) return;
   let changed = false;
   for (const key of SHARED_KEYS) {
     if (state[key] !== prev[key]) {
