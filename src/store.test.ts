@@ -920,16 +920,17 @@ describe("play modes", () => {
 });
 
 describe("clock pauses while waiting for an answer", () => {
-  it("auto-pauses when a question is pending, then resumes automatically once answered", async () => {
-    start({}, false);
+  it("Try mode auto-pauses immediately when a question is pending, then resumes once answered", async () => {
+    start({ playMode: "try" }, true);
     expect(useGame.getState().clockRunning).toBe(true);
     const pq = ask(def("standard", "small", "radar", "1 mi"));
     let s = useGame.getState();
     expect(s.pendingQuestion?.id).toBe(pq.id);
     expect(s.clockRunning).toBe(false);
     expect(s.pausedForQuestion).toBe(true);
+    expect(s.pendingPauseAt).toBeNull();
     expect(s.clockStartedAt).toBeNull();
-    // Manual resume can't bypass a pending question.
+    // Manual resume can't bypass the pending-answer pause in Try mode.
     s.resumeClock();
     expect(useGame.getState().clockRunning).toBe(false);
     await useGame.getState().answerPending();
@@ -940,8 +941,45 @@ describe("clock pauses while waiting for an answer", () => {
     expect(s.clockStartedAt).not.toBeNull();
   });
 
+  it("Sandbox does not auto-pause while waiting for an answer", () => {
+    start({ playMode: "sandbox" }, false);
+    ask(def("standard", "small", "radar", "1 mi"));
+    const s = useGame.getState();
+    expect(s.pendingQuestion).not.toBeNull();
+    expect(s.clockRunning).toBe(true);
+    expect(s.pausedForQuestion).toBe(false);
+    expect(s.pendingPauseAt).toBeNull();
+  });
+
+  it("Play mode keeps running for the 10/10/20-minute answer window, then auto-pauses and resumes after the answer", async () => {
+    start({ playMode: "play", playRole: "seeker" }, false);
+    const before = Date.now();
+    ask(def("standard", "small", "radar", "1 mi"));
+    let s = useGame.getState();
+    expect(s.clockRunning).toBe(true);
+    expect(s.pausedForQuestion).toBe(false);
+    expect(s.pendingPauseAt).not.toBeNull();
+    expect(s.pendingPauseAt! - before).toBeGreaterThanOrEqual(10 * 60_000 - 50);
+    expect(s.pendingPauseAt! - before).toBeLessThanOrEqual(10 * 60_000 + 50);
+    // Window hasn't expired yet → clock stays running.
+    expect(s.checkAnswerWindow()).toBe(false);
+    expect(useGame.getState().clockRunning).toBe(true);
+    // Simulate the window expiring.
+    useGame.setState({ pendingPauseAt: Date.now() - 1000 });
+    expect(useGame.getState().checkAnswerWindow()).toBe(true);
+    s = useGame.getState();
+    expect(s.clockRunning).toBe(false);
+    expect(s.pausedForQuestion).toBe(true);
+    // Answering resumes the clock and clears the deadline.
+    await useGame.getState().answerPending();
+    s = useGame.getState();
+    expect(s.clockRunning).toBe(true);
+    expect(s.pausedForQuestion).toBe(false);
+    expect(s.pendingPauseAt).toBeNull();
+  });
+
   it("keeps a manual pause paused after the answer arrives", async () => {
-    start({}, false);
+    start({ playMode: "try" }, true);
     useGame.getState().pauseClock();
     expect(useGame.getState().clockRunning).toBe(false);
     ask(def("standard", "small", "radar", "1 mi"));

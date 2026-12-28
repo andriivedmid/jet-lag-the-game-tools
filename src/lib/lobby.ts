@@ -67,6 +67,8 @@ type SharedState = Pick<
   | "elapsedSec"
   | "clockRunning"
   | "clockStartedAt"
+  | "pausedForQuestion"
+  | "pendingPauseAt"
   | "history"
   | "expertAsked"
   | "leaderboard"
@@ -96,6 +98,8 @@ const SHARED_KEYS: Array<keyof SharedState> = [
   "elapsedSec",
   "clockRunning",
   "clockStartedAt",
+  "pausedForQuestion",
+  "pendingPauseAt",
   "history",
   "expertAsked",
   "leaderboard",

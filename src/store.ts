@@ -57,7 +57,7 @@ import {
 } from "./data/questions";
 import { computeAnswer, rewardFor } from "./lib/solver";
 import { pendingFromReplacement } from "./lib/pending";
-import { TRY_ANSWER_PENALTY_MIN } from "./data/playModes";
+import { ANSWER_WINDOW_MIN, TRY_ANSWER_PENALTY_MIN } from "./data/playModes";
 
 export interface BoardState {
   /** Square bounding box around the circular board (used by overlays and map fit). */
@@ -133,6 +133,8 @@ interface PersistedState {
   clockStartedAt: number | null;
   /** True when the clock was auto-paused only because a question is waiting for an answer. */
   pausedForQuestion: boolean;
+  /** Play mode: wall-clock time (ms) when the clock should auto-pause if the question is still unanswered. */
+  pendingPauseAt: number | null;
   history: QuestionRecord[];
   expertAsked: Partial<Record<Category, string[]>>;
   leaderboard: RoundResult[];
@@ -166,6 +168,8 @@ export interface GameStore extends PersistedState {
   toggleStationRuledOut: (stationId: string) => void;
   enterEndgame: () => boolean;
   askQuestion: (pq: PendingQuestion) => void;
+  /** Auto-pause in Play mode once a pending question's 10/10/20-minute answer window runs out. */
+  checkAnswerWindow: () => boolean;
   answerPending: (override?: string) => Promise<boolean>;
   vetoPending: () => boolean;
   randomizePending: () => boolean;
@@ -216,6 +220,7 @@ function initialPersisted(): PersistedState {
     clockRunning: false,
     clockStartedAt: null,
     pausedForQuestion: false,
+    pendingPauseAt: null,
     history: [],
     expertAsked: {},
     leaderboard: [],
@@ -445,6 +450,7 @@ export const useGame = create<GameStore>()(
           clockRunning: true,
           clockStartedAt: Date.now(),
           pausedForQuestion: false,
+          pendingPauseAt: null,
           history: [],
           expertAsked: {},
           roundNumber: get().leaderboard.length + 1,
@@ -473,6 +479,7 @@ export const useGame = create<GameStore>()(
           screen: "setup",
           endgame: null,
           pausedForQuestion: false,
+          pendingPauseAt: null,
           pendingQuestion: null,
           draws: [],
           clockRunning: false,
@@ -630,6 +637,7 @@ export const useGame = create<GameStore>()(
         set({
           phase: "endgame",
           pausedForQuestion: false,
+          pendingPauseAt: null,
           ...(resumeFromQuestion ? { clockRunning: true, clockStartedAt: Date.now() } : {}),
           endgame: {
             startedAtSec: Math.floor(getElapsedSec(s)),
@@ -665,17 +673,38 @@ export const useGame = create<GameStore>()(
 
       askQuestion: (pq) => {
         const s = get();
-        // Waiting on the hider's answer pauses the round clock. Manual pauses stay manual
-        // (pausedForQuestion only records pauses caused by a pending question).
-        const autoPause = s.clockRunning && s.phase === "seeking";
+        const playMode = s.config?.playMode ?? "sandbox";
+        const runningNow = s.clockRunning && s.phase === "seeking";
+        // Try pauses immediately while the hider confirms/vetoes/rerolls.
+        const autoPause = playMode === "try" && runningNow;
         const pausedSec = autoPause ? Math.floor(getElapsedSec(s)) : s.elapsedSec;
+        // Play keeps the clock running for the answer window (10/10/20 min) and only pauses
+        // if the question is still unanswered when that window expires.
+        const pendingPauseAt = playMode === "play" && runningNow && s.config ? Date.now() + ANSWER_WINDOW_MIN[s.config.size] * 60_000 : null;
         set({
           pendingQuestion: pq,
+          pendingPauseAt,
           selectedDefId: null,
           mapPreview: null,
           pickMode: null,
           ...(autoPause ? { elapsedSec: pausedSec, clockRunning: false, clockStartedAt: null, pausedForQuestion: true } : {}),
         });
+      },
+
+      checkAnswerWindow: () => {
+        const s = get();
+        if (!s.pendingQuestion || s.phase !== "seeking" || s.pendingPauseAt === null) return false;
+        if (!s.clockRunning || s.clockStartedAt === null) return false;
+        if (Date.now() < s.pendingPauseAt) return false;
+        // Freeze the clock at the deadline, not at whenever the interval happened to tick.
+        const elapsed = s.elapsedSec + Math.max(0, (s.pendingPauseAt - s.clockStartedAt) / 1000);
+        set({
+          elapsedSec: Math.floor(elapsed),
+          clockRunning: false,
+          clockStartedAt: null,
+          pausedForQuestion: true,
+        });
+        return true;
       },
 
       answerPending: async (override) => {
@@ -853,6 +882,7 @@ export const useGame = create<GameStore>()(
             },
             pendingQuestion: null,
             pausedForQuestion: false,
+            pendingPauseAt: null,
             draws,
             deck,
             discard,
@@ -920,6 +950,7 @@ export const useGame = create<GameStore>()(
           discard: card && !keepCard ? [...s.discard, card.defId] : s.discard,
           pendingQuestion: null,
           pausedForQuestion: false,
+          pendingPauseAt: null,
           lastQuestionAt: { ...pq.at },
           history: [...s.history, record],
           busy: null,
@@ -994,11 +1025,19 @@ export const useGame = create<GameStore>()(
           reward: null,
           atSec: Math.floor(getElapsedSec(s)),
         };
+        const isPlay = (cfg.playMode ?? "sandbox") === "play";
+        const resumeFromDeadline = isPlay && s.pausedForQuestion;
+        const nowClockRunning = resumeFromDeadline ? true : s.clockRunning;
+        const pendingPauseAt = isPlay && nowClockRunning ? Date.now() + ANSWER_WINDOW_MIN[cfg.size] * 60_000 : null;
         set({
           // Try mode rerolls are free and do not consume a Randomize card.
           hand: card && !freeTry ? s.hand.filter((c) => c.uid !== card.uid) : s.hand,
           discard: card && !freeTry ? [...s.discard, card.defId] : s.discard,
           pendingQuestion: replacement,
+          pendingPauseAt,
+          // Try stays paused for the replacement; Play gets a fresh 10/10/20 answer window.
+          pausedForQuestion: isPlay ? false : s.pausedForQuestion,
+          ...(resumeFromDeadline ? { clockRunning: true, clockStartedAt: Date.now() } : {}),
           history: [...s.history, record],
           busy: null,
           mapPreview: null,
@@ -1205,6 +1244,7 @@ export const useGame = create<GameStore>()(
           phase: "seeking",
           moveFromStationId: null,
           pausedForQuestion: false,
+          pendingPauseAt: null,
           clockRunning: true,
           clockStartedAt: Date.now(),
           lastQuestionAt: null,
@@ -1487,6 +1527,7 @@ export const useGame = create<GameStore>()(
           clockRunning: false,
           clockStartedAt: null,
           pausedForQuestion: false,
+          pendingPauseAt: null,
           bonusMinutes: s.bonusMinutes,
           pendingQuestion: null,
           draws: [],
@@ -1505,14 +1546,20 @@ export const useGame = create<GameStore>()(
         const s = get();
         if (!s.clockRunning) return;
         const sec = Math.floor(getElapsedSec(s));
-        set({ elapsedSec: sec, clockRunning: false, clockStartedAt: null });
+        set({ elapsedSec: sec, clockRunning: false, clockStartedAt: null, pausedForQuestion: false, pendingPauseAt: null });
       },
 
       resumeClock: () => {
         const s = get();
-        if (s.pendingQuestion) return; // clock resumes automatically once the answer arrives
+        // Auto-paused for a pending answer: it resumes by itself once the hider responds.
+        if (s.pendingQuestion && s.pausedForQuestion) return;
         if (s.clockRunning || (s.phase !== "seeking" && s.phase !== "endgame")) return;
-        set({ clockRunning: true, clockStartedAt: Date.now(), pausedForQuestion: false });
+        const playMode = s.config?.playMode ?? "sandbox";
+        const pendingPauseAt =
+          s.pendingQuestion && s.phase === "seeking" && playMode === "play" && s.config
+            ? Date.now() + ANSWER_WINDOW_MIN[s.config.size] * 60_000
+            : null;
+        set({ clockRunning: true, clockStartedAt: Date.now(), pausedForQuestion: false, pendingPauseAt });
       },
 
       closeEndModal: () => set({ endModalOpen: false }),
@@ -1586,6 +1633,7 @@ export const useGame = create<GameStore>()(
         clockRunning: s.clockRunning,
         clockStartedAt: s.clockStartedAt,
         pausedForQuestion: s.pausedForQuestion,
+        pendingPauseAt: s.pendingPauseAt,
         history: s.history,
         expertAsked: s.expertAsked,
         leaderboard: s.leaderboard,

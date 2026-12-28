@@ -25,6 +25,8 @@ export default function GameHeader() {
   const elapsedSec = useGame((s) => s.elapsedSec);
   const clockStartedAt = useGame((s) => s.clockStartedAt);
   const pendingQuestion = useGame((s) => s.pendingQuestion);
+  const pausedForQuestion = useGame((s) => s.pausedForQuestion);
+  const pendingPauseAt = useGame((s) => s.pendingPauseAt);
   const setRole = useGame((s) => s.setRole);
   const setAutoAnswer = useGame((s) => s.setAutoAnswer);
   const pauseClock = useGame((s) => s.pauseClock);
@@ -36,6 +38,8 @@ export default function GameHeader() {
   const now = getElapsedSec({ elapsedSec, clockRunning, clockStartedAt });
   const clockActive = phase === "seeking" || phase === "endgame";
   const waitingForAnswer = !!pendingQuestion && phase !== "ended";
+  const pausedWaiting = waitingForAnswer && pausedForQuestion && !clockRunning;
+  const answerWindowLeft = waitingForAnswer && clockRunning && pendingPauseAt ? Math.max(0, Math.ceil((pendingPauseAt - Date.now()) / 1000)) : null;
   const place = config.center.label.split(",")[0];
   const playMode = config.playMode ?? "sandbox";
   const roleLocked = playMode === "play" || playMode === "try";
@@ -71,15 +75,17 @@ export default function GameHeader() {
           type="button"
           className={`clock-toggle ${clockRunning && clockActive ? "running" : ""}`}
           onClick={() => (clockRunning ? pauseClock() : resumeClock())}
-          disabled={!clockActive || waitingForAnswer}
+          disabled={!clockActive || pausedWaiting}
           title={
-            waitingForAnswer
+            pausedWaiting
               ? "Clock paused while waiting for the hider's answer"
-              : phase === "moving"
-                ? "Clock paused during Move"
-                : clockRunning
-                  ? "Pause clock"
-                  : "Resume clock"
+              : answerWindowLeft !== null
+                ? "Clock runs for the answer window, then pauses if still unanswered"
+                : phase === "moving"
+                  ? "Clock paused during Move"
+                  : clockRunning
+                    ? "Pause clock"
+                    : "Resume clock"
           }
           aria-label={clockRunning ? "Pause round clock" : "Resume round clock"}
         >
@@ -87,9 +93,11 @@ export default function GameHeader() {
         </button>
         <div className="clock-readout">
           <span className="clock-label">
-            {waitingForAnswer
+            {pausedWaiting
               ? "CLOCK PAUSED · WAITING FOR ANSWER"
-              : phase === "moving"
+              : answerWindowLeft !== null
+                ? `ANSWER WINDOW · ${formatClock(answerWindowLeft)}`
+                : phase === "moving"
                 ? "CLOCK PAUSED · MOVE IN PROGRESS"
                 : phase === "ended"
                   ? "ROUND ENDED"

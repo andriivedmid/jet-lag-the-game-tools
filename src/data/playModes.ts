@@ -6,5 +6,8 @@ export const PLAY_MODE_NAMES: Record<PlayMode, string> = {
   sandbox: "Sandbox",
 };
 
-/** Minutes added to the round clock for each auto-answered question in Try mode. */
-export const TRY_ANSWER_PENALTY_MIN: Record<GameSize, number> = { small: 10, medium: 10, large: 20 };
+/** Answer window: 10 min (Small/Medium) or 20 min (Large). In Try mode this is the
+ * auto-answer penalty added on confirm; in Play mode it's how long the clock keeps
+ * running after a question before auto-pausing while waiting for the hider. */
+export const ANSWER_WINDOW_MIN: Record<GameSize, number> = { small: 10, medium: 10, large: 20 };
+export const TRY_ANSWER_PENALTY_MIN = ANSWER_WINDOW_MIN;

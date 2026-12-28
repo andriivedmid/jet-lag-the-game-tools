@@ -25,6 +25,16 @@ export default function GameScreen() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [board?.stations, board?.bounds, config?.center.lat, config?.center.lng]);
 
+  // Play mode: auto-pause the clock once a pending question's answer window expires.
+  useEffect(() => {
+    const tick = () => {
+      useGame.getState().checkAnswerWindow();
+    };
+    tick();
+    const id = setInterval(tick, 500);
+    return () => clearInterval(id);
+  }, []);
+
   // Play and Try are two-device modes: the device whose role matches the chosen role hosts
   // the lobby; the guest joins from the invite link and gets the opposite role automatically.
   useEffect(() => {
