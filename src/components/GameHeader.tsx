@@ -24,6 +24,7 @@ export default function GameHeader() {
   const clockRunning = useGame((s) => s.clockRunning);
   const elapsedSec = useGame((s) => s.elapsedSec);
   const clockStartedAt = useGame((s) => s.clockStartedAt);
+  const pendingQuestion = useGame((s) => s.pendingQuestion);
   const setRole = useGame((s) => s.setRole);
   const setAutoAnswer = useGame((s) => s.setAutoAnswer);
   const pauseClock = useGame((s) => s.pauseClock);
@@ -34,6 +35,7 @@ export default function GameHeader() {
 
   const now = getElapsedSec({ elapsedSec, clockRunning, clockStartedAt });
   const clockActive = phase === "seeking" || phase === "endgame";
+  const waitingForAnswer = !!pendingQuestion && phase !== "ended";
   const place = config.center.label.split(",")[0];
   const playMode = config.playMode ?? "sandbox";
   const roleLocked = playMode === "play" || playMode === "try";
@@ -69,25 +71,35 @@ export default function GameHeader() {
           type="button"
           className={`clock-toggle ${clockRunning && clockActive ? "running" : ""}`}
           onClick={() => (clockRunning ? pauseClock() : resumeClock())}
-          disabled={!clockActive}
-          title={phase === "moving" ? "Clock paused during Move" : clockRunning ? "Pause clock" : "Resume clock"}
+          disabled={!clockActive || waitingForAnswer}
+          title={
+            waitingForAnswer
+              ? "Clock paused while waiting for the hider's answer"
+              : phase === "moving"
+                ? "Clock paused during Move"
+                : clockRunning
+                  ? "Pause clock"
+                  : "Resume clock"
+          }
           aria-label={clockRunning ? "Pause round clock" : "Resume round clock"}
         >
           {phase === "moving" ? <Pause size={15} /> : clockRunning ? <Pause size={15} /> : <Play size={15} />}
         </button>
         <div className="clock-readout">
           <span className="clock-label">
-            {phase === "moving"
-              ? "CLOCK PAUSED · MOVE IN PROGRESS"
-              : phase === "ended"
-                ? "ROUND ENDED"
-                : phase === "endgame"
-                  ? clockRunning
-                    ? "ENDGAME · CLOCK RUNNING"
-                    : "ENDGAME · CLOCK PAUSED"
-                  : clockRunning
-                    ? "ROUND CLOCK"
-                    : "CLOCK PAUSED"}
+            {waitingForAnswer
+              ? "CLOCK PAUSED · WAITING FOR ANSWER"
+              : phase === "moving"
+                ? "CLOCK PAUSED · MOVE IN PROGRESS"
+                : phase === "ended"
+                  ? "ROUND ENDED"
+                  : phase === "endgame"
+                    ? clockRunning
+                      ? "ENDGAME · CLOCK RUNNING"
+                      : "ENDGAME · CLOCK PAUSED"
+                    : clockRunning
+                      ? "ROUND CLOCK"
+                      : "CLOCK PAUSED"}
           </span>
           <strong className="mono">{formatClock(now)}</strong>
         </div>

@@ -131,6 +131,8 @@ interface PersistedState {
   elapsedSec: number;
   clockRunning: boolean;
   clockStartedAt: number | null;
+  /** True when the clock was auto-paused only because a question is waiting for an answer. */
+  pausedForQuestion: boolean;
   history: QuestionRecord[];
   expertAsked: Partial<Record<Category, string[]>>;
   leaderboard: RoundResult[];
@@ -213,6 +215,7 @@ function initialPersisted(): PersistedState {
     elapsedSec: 0,
     clockRunning: false,
     clockStartedAt: null,
+    pausedForQuestion: false,
     history: [],
     expertAsked: {},
     leaderboard: [],
@@ -441,6 +444,7 @@ export const useGame = create<GameStore>()(
           elapsedSec: 0,
           clockRunning: true,
           clockStartedAt: Date.now(),
+          pausedForQuestion: false,
           history: [],
           expertAsked: {},
           roundNumber: get().leaderboard.length + 1,
@@ -468,6 +472,7 @@ export const useGame = create<GameStore>()(
         set({
           screen: "setup",
           endgame: null,
+          pausedForQuestion: false,
           pendingQuestion: null,
           draws: [],
           clockRunning: false,
@@ -621,8 +626,11 @@ export const useGame = create<GameStore>()(
         const cells = new Uint8Array(total).fill(1);
         const droppedDrawCards = s.draws.flatMap((d) => d.cards);
         const station = currentStationOf(s);
+        const resumeFromQuestion = s.pausedForQuestion;
         set({
           phase: "endgame",
+          pausedForQuestion: false,
+          ...(resumeFromQuestion ? { clockRunning: true, clockStartedAt: Date.now() } : {}),
           endgame: {
             startedAtSec: Math.floor(getElapsedSec(s)),
             zoneCenter: { lat: s.hider.lat, lng: s.hider.lng },
@@ -656,11 +664,17 @@ export const useGame = create<GameStore>()(
       },
 
       askQuestion: (pq) => {
+        const s = get();
+        // Waiting on the hider's answer pauses the round clock. Manual pauses stay manual
+        // (pausedForQuestion only records pauses caused by a pending question).
+        const autoPause = s.clockRunning && s.phase === "seeking";
+        const pausedSec = autoPause ? Math.floor(getElapsedSec(s)) : s.elapsedSec;
         set({
           pendingQuestion: pq,
           selectedDefId: null,
           mapPreview: null,
           pickMode: null,
+          ...(autoPause ? { elapsedSec: pausedSec, clockRunning: false, clockStartedAt: null, pausedForQuestion: true } : {}),
         });
       },
 
@@ -804,6 +818,7 @@ export const useGame = create<GameStore>()(
             );
           }
 
+          const resumeFromQuestion = cur.pausedForQuestion && (cur.phase === "seeking" || cur.phase === "endgame");
           const tryPenaltyMin = (cfg.playMode ?? "sandbox") === "try" ? TRY_ANSWER_PENALTY_MIN[cfg.size] : 0;
           const detailParts = [computed.detail, computed.dataNote].filter(Boolean);
           if (freeQuestionUsed) detailParts.push("Curse of the Impressionable Consumer: this question was free.");
@@ -837,6 +852,7 @@ export const useGame = create<GameStore>()(
               autoRuledOut: [...autoRuledOut],
             },
             pendingQuestion: null,
+            pausedForQuestion: false,
             draws,
             deck,
             discard,
@@ -849,6 +865,7 @@ export const useGame = create<GameStore>()(
             busy: null,
             mapPreview: null,
             ...(tryPenaltyMin > 0 ? { elapsedSec: cur.elapsedSec + tryPenaltyMin * 60 } : {}),
+            ...(resumeFromQuestion ? { clockRunning: true, clockStartedAt: Date.now() } : {}),
             // Only Sandbox auto-switches devices to the hider to manage the draw; Play and
             // Try are two-device modes where the hider's own device picks the cards.
             ...(draws.length > 0 && cur.autoAnswer && (cfg.playMode ?? "sandbox") === "sandbox" ? { role: "hider" as Role } : {}),
@@ -897,14 +914,17 @@ export const useGame = create<GameStore>()(
           reward: null,
           atSec: Math.floor(getElapsedSec(s)),
         };
+        const resumeFromQuestion = s.pausedForQuestion && (s.phase === "seeking" || s.phase === "endgame");
         set({
           hand,
           discard: card && !keepCard ? [...s.discard, card.defId] : s.discard,
           pendingQuestion: null,
+          pausedForQuestion: false,
           lastQuestionAt: { ...pq.at },
           history: [...s.history, record],
           busy: null,
           mapPreview: null,
+          ...(resumeFromQuestion ? { clockRunning: true, clockStartedAt: Date.now() } : {}),
         });
         get().pushToast(
           "info",
@@ -1184,6 +1204,7 @@ export const useGame = create<GameStore>()(
           board: { ...s.board, mask: encodeMask(cells), areaOps: [], manualRuledOut: [], autoRuledOut: [], remaining: total },
           phase: "seeking",
           moveFromStationId: null,
+          pausedForQuestion: false,
           clockRunning: true,
           clockStartedAt: Date.now(),
           lastQuestionAt: null,
@@ -1465,6 +1486,7 @@ export const useGame = create<GameStore>()(
           elapsedSec: score.baseSec,
           clockRunning: false,
           clockStartedAt: null,
+          pausedForQuestion: false,
           bonusMinutes: s.bonusMinutes,
           pendingQuestion: null,
           draws: [],
@@ -1488,8 +1510,9 @@ export const useGame = create<GameStore>()(
 
       resumeClock: () => {
         const s = get();
+        if (s.pendingQuestion) return; // clock resumes automatically once the answer arrives
         if (s.clockRunning || (s.phase !== "seeking" && s.phase !== "endgame")) return;
-        set({ clockRunning: true, clockStartedAt: Date.now() });
+        set({ clockRunning: true, clockStartedAt: Date.now(), pausedForQuestion: false });
       },
 
       closeEndModal: () => set({ endModalOpen: false }),
@@ -1562,6 +1585,7 @@ export const useGame = create<GameStore>()(
         elapsedSec: s.elapsedSec,
         clockRunning: s.clockRunning,
         clockStartedAt: s.clockStartedAt,
+        pausedForQuestion: s.pausedForQuestion,
         history: s.history,
         expertAsked: s.expertAsked,
         leaderboard: s.leaderboard,

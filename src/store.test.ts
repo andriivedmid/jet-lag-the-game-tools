@@ -919,6 +919,52 @@ describe("play modes", () => {
   });
 });
 
+describe("clock pauses while waiting for an answer", () => {
+  it("auto-pauses when a question is pending, then resumes automatically once answered", async () => {
+    start({}, false);
+    expect(useGame.getState().clockRunning).toBe(true);
+    const pq = ask(def("standard", "small", "radar", "1 mi"));
+    let s = useGame.getState();
+    expect(s.pendingQuestion?.id).toBe(pq.id);
+    expect(s.clockRunning).toBe(false);
+    expect(s.pausedForQuestion).toBe(true);
+    expect(s.clockStartedAt).toBeNull();
+    // Manual resume can't bypass a pending question.
+    s.resumeClock();
+    expect(useGame.getState().clockRunning).toBe(false);
+    await useGame.getState().answerPending();
+    s = useGame.getState();
+    expect(s.pendingQuestion).toBeNull();
+    expect(s.pausedForQuestion).toBe(false);
+    expect(s.clockRunning).toBe(true);
+    expect(s.clockStartedAt).not.toBeNull();
+  });
+
+  it("keeps a manual pause paused after the answer arrives", async () => {
+    start({}, false);
+    useGame.getState().pauseClock();
+    expect(useGame.getState().clockRunning).toBe(false);
+    ask(def("standard", "small", "radar", "1 mi"));
+    expect(useGame.getState().pausedForQuestion).toBe(false);
+    await useGame.getState().answerPending();
+    const s = useGame.getState();
+    expect(s.clockRunning).toBe(false);
+    expect(s.pausedForQuestion).toBe(false);
+  });
+
+  it("resumes after a Veto as well", () => {
+    start({ playMode: "try", playRole: "hider" }, true);
+    ask(def("standard", "small", "radar", 0));
+    expect(useGame.getState().clockRunning).toBe(false);
+    expect(useGame.getState().pausedForQuestion).toBe(true);
+    expect(useGame.getState().vetoPending()).toBe(true);
+    const s = useGame.getState();
+    expect(s.pendingQuestion).toBeNull();
+    expect(s.pausedForQuestion).toBe(false);
+    expect(s.clockRunning).toBe(true);
+  });
+});
+
 describe("endgame", () => {
   it("requires the seekers' exact location to be inside the hider's hiding zone, then clears all questions and saves that spot", async () => {
     start({}, false);
